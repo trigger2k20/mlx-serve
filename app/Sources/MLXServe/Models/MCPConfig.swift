@@ -77,13 +77,17 @@ struct MCPServerEntry: Codable, Equatable {
     /// When omitted, MCPManager defaults to `~/.mlx-serve/workspace` so filesystem/shell servers
     /// land in a sane location by default rather than wherever macOS launched the .app from.
     var cwd: String?
+    /// Run this stdio server on the Mac even while the Agent Sandbox is on. For
+    /// servers the user trusts that need the Mac (a venv, an app bundle).
+    var runOnHost: Bool?
     /// Keys inside this entry that this build does not model: another MCP host's
     /// fields, or ones a newer release added. save() rewrites the file whole.
     var extra: [String: JSONValue] = [:]
 
     init(command: String? = nil, args: [String]? = nil, url: String? = nil,
          headers: [String: String]? = nil, type: String? = nil,
-         env: [String: String]? = nil, disabled: Bool? = nil, cwd: String? = nil) {
+         env: [String: String]? = nil, disabled: Bool? = nil, cwd: String? = nil,
+         runOnHost: Bool? = nil) {
         self.command = command
         self.args = args
         self.url = url
@@ -92,10 +96,11 @@ struct MCPServerEntry: Codable, Equatable {
         self.env = env
         self.disabled = disabled
         self.cwd = cwd
+        self.runOnHost = runOnHost
     }
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
-        case command, args, url, headers, type, env, disabled, cwd
+        case command, args, url, headers, type, env, disabled, cwd, runOnHost
     }
 
     init(from decoder: Decoder) throws {
@@ -108,6 +113,7 @@ struct MCPServerEntry: Codable, Equatable {
         env = try c.decodeIfPresent([String: String].self, forKey: .env)
         disabled = try c.decodeIfPresent(Bool.self, forKey: .disabled)
         cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
+        runOnHost = try c.decodeIfPresent(Bool.self, forKey: .runOnHost)
         extra = try decoder.container(keyedBy: DynamicCodingKey.self)
             .unmodelled(known: Set(CodingKeys.allCases.map(\.stringValue)))
     }
@@ -122,6 +128,7 @@ struct MCPServerEntry: Codable, Equatable {
         try c.encodeIfPresent(env, forKey: .env)
         try c.encodeIfPresent(disabled, forKey: .disabled)
         try c.encodeIfPresent(cwd, forKey: .cwd)
+        try c.encodeIfPresent(runOnHost, forKey: .runOnHost)
         var dynamic = encoder.container(keyedBy: DynamicCodingKey.self)
         try dynamic.encodeUnmodelled(extra, known: Set(CodingKeys.allCases.map(\.stringValue)))
     }

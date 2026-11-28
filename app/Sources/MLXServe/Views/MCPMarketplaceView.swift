@@ -71,7 +71,15 @@ struct MCPMarketplaceView: View {
                 .foregroundStyle(.red)
                 .clipShape(Capsule())
         case .stdio:
-            EmptyView()
+            if entry.runOnHost == true {
+                Text("Mac")
+                    .font(.app(.caption2).weight(.semibold))
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.18))
+                    .foregroundStyle(.orange)
+                    .clipShape(Capsule())
+                    .help("runOnHost: runs on your Mac even with the Agent Sandbox on")
+            }
         }
     }
 

@@ -37,23 +37,25 @@ struct MCPStdio {
 // MARK: - Routing
 
 enum MCPSpawnerRouter {
-    /// Sandbox ON → the guest. Sandbox OFF → the host, as before.
+    /// Sandbox ON → the guest. Sandbox OFF, or an entry marked `runOnHost` →
+    /// the host.
     ///
     /// Under `MAS_BUILD` there is no host arm at all: `HostMCPSpawner` is
     /// compiled out, so this can only ever return the guest spawner.
-    static func spawner(sandboxEnabled: Bool) -> MCPSpawner {
+    static func spawner(sandboxEnabled: Bool, runOnHost: Bool = false) -> MCPSpawner {
         #if MAS_BUILD
         return GuestMCPSpawner()
         #else
-        return sandboxEnabled ? GuestMCPSpawner() : HostMCPSpawner()
+        return (sandboxEnabled && !runOnHost) ? GuestMCPSpawner() : HostMCPSpawner()
         #endif
     }
 
     /// Pure decision, so the routing table is testable without spawning anything.
-    /// Mirrors `spawner(sandboxEnabled:)` exactly.
-    static func destination(sandboxEnabled: Bool, masBuild: Bool = BuildFeatures.current.isMAS) -> Destination {
+    /// Mirrors `spawner(sandboxEnabled:runOnHost:)` exactly.
+    static func destination(sandboxEnabled: Bool, runOnHost: Bool = false,
+                            masBuild: Bool = BuildFeatures.current.isMAS) -> Destination {
         if masBuild { return .guest }
-        return sandboxEnabled ? .guest : .host
+        return (sandboxEnabled && !runOnHost) ? .guest : .host
     }
 
     enum Destination: Equatable { case host, guest }

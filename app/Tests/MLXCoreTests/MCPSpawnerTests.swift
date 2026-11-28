@@ -435,3 +435,22 @@ final class GuestMCPArgTranslationTests: XCTestCase {
         XCTAssertFalse(GuestMCPSpawner.isHostPath("/usr/bin/python3"))
     }
 }
+
+final class MCPRunOnHostTests: XCTestCase {
+
+    func testRunOnHostKeepsTheServerOnTheMacWithTheSandboxOn() {
+        XCTAssertEqual(MCPSpawnerRouter.destination(sandboxEnabled: true, runOnHost: true, masBuild: false), .host)
+        XCTAssertEqual(MCPSpawnerRouter.destination(sandboxEnabled: true, runOnHost: false, masBuild: false), .guest)
+        // The App Store build has no host arm, whatever the entry says.
+        XCTAssertEqual(MCPSpawnerRouter.destination(sandboxEnabled: true, runOnHost: true, masBuild: true), .guest)
+    }
+
+    func testRunOnHostSurvivesAnMCPJsonRoundTrip() throws {
+        let json = #"{"mcpServers":{"t":{"command":"/Users/me/venv/bin/python","runOnHost":true}}}"#
+        let config = try JSONDecoder().decode(MCPConfig.self, from: Data(json.utf8))
+        XCTAssertEqual(config.mcpServers["t"]?.runOnHost, true)
+        let again = try JSONDecoder().decode(MCPConfig.self, from: JSONEncoder().encode(config))
+        XCTAssertEqual(again.mcpServers["t"]?.runOnHost, true)
+        XCTAssertNil(again.mcpServers["t"]?.extra["runOnHost"])
+    }
+}
