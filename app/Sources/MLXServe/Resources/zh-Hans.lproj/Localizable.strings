@@ -2579,3 +2579,6 @@
 
 "Chat target" = "聊天目标";
 "%@ is not loaded yet. Your next message loads it first." = "%@ 尚未加载。你的下一条消息会先加载它。";
+"Monitoring" = "监控";
+"Server is not running" = "服务器未运行";
+"Start the server to see its live metrics." = "启动服务器以查看实时指标。";

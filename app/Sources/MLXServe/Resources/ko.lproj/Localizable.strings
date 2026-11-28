@@ -2511,3 +2511,6 @@
 
 "Chat target" = "채팅 대상";
 "%@ is not loaded yet. Your next message loads it first." = "%@ 모델이 아직 로드되지 않았습니다. 다음 메시지에서 먼저 로드합니다.";
+"Monitoring" = "모니터링";
+"Server is not running" = "서버가 실행 중이 아닙니다";
+"Start the server to see its live metrics." = "실시간 지표를 보려면 서버를 시작하세요.";
