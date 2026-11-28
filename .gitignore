@@ -115,3 +115,19 @@ app-web/node_modules/
 
 # Remotion's Chrome Headless Shell download (film.mjs renders from the folder it runs in)
 .remotion/
+
+# macOS-Spezialdateien
+._*
+.AppleDouble
+.AppleDB
+.AppleDesktop
+.localized
+.VolumeIcon.icns
+.com.apple.timemachine.supported
+.Spotlight-V100
+.fseventsd
+.Trashes
+.TemporaryItems
+.DocumentRevisions-V100
+.PKInstallSandboxManager-SystemSoftware
+.vol
