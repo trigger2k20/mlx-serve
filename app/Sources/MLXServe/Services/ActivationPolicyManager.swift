@@ -50,7 +50,8 @@ final class ActivationPolicyManager {
         // Minimized windows report isVisible == false but must keep the app
         // .regular — dropping to .accessory would make them unreachable.
         guard w.isVisible || w.isMiniaturized else { return false }
-        guard !w.isPanel, w.canBecomeMain else { return false }
+        // AppKit answers canBecomeMain false for a minimized window (it is not visible).
+        guard !w.isPanel, w.canBecomeMain || w.isMiniaturized else { return false }
         if w.className == "NSStatusBarWindow" { return false }
         if w.className.contains("MenuBarExtra") { return false }
         return true

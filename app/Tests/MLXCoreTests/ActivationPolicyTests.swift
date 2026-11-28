@@ -49,6 +49,13 @@ final class ActivationPolicyTests: XCTestCase {
         XCTAssertEqual(ActivationPolicyManager.policy(for: [userWindow()]), .regular)
     }
 
+    func testMinimizedWindowKeepsTheDockIconThoughAppKitSaysItCannotBecomeMain() {
+        let minimized = ActivationPolicyManager.WindowInfo(
+            isVisible: false, isMiniaturized: true, isPanel: false,
+            canBecomeMain: false, className: "SwiftUI.AppKitWindow")
+        XCTAssertEqual(ActivationPolicyManager.policy(for: [minimized]), .regular)
+    }
+
     func testUserWindowAmongChromeIsRegular() {
         let windows: [ActivationPolicyManager.WindowInfo] = [
             .init(isVisible: true, isMiniaturized: false, isPanel: false,
