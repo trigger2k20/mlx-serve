@@ -115,6 +115,7 @@ final class MCPManager: ObservableObject, MCPToolRouting {
     private func startOne(id: String, entry: MCPServerEntry) async {
         do {
             let session: Session
+            let entry = try await MCPEnvPlaceholders.resolved(entry)
             switch entry.transport {
             case .stdio:
                 session = try await spawnAndConnect(id: id, entry: entry)
