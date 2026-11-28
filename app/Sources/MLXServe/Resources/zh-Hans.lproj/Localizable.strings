@@ -2578,3 +2578,4 @@
 "Local Memory" = "本机内存";
 
 "Chat target" = "聊天目标";
+"%@ is not loaded yet. Your next message loads it first." = "%@ 尚未加载。你的下一条消息会先加载它。";

@@ -2510,3 +2510,4 @@
 "Local Memory" = "로컬 메모리";
 
 "Chat target" = "채팅 대상";
+"%@ is not loaded yet. Your next message loads it first." = "%@ 모델이 아직 로드되지 않았습니다. 다음 메시지에서 먼저 로드합니다.";
