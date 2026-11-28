@@ -152,44 +152,52 @@ struct MCPMarketplaceView: View {
                     .font(.app(.subheadline).weight(.semibold))
                 // OrderedDictionary doesn't conform to RandomAccessCollection directly; .elements does.
                 ForEach(custom.elements, id: \.key) { id, entry in
-                    HStack(spacing: 8) {
-                        Image(systemName: customIcon(for: entry))
-                            .foregroundStyle(.secondary)
-                        VStack(alignment: .leading, spacing: 2) {
-                            HStack(spacing: 6) {
-                                Text(id).font(.app(.body).weight(.medium))
-                                transportBadge(for: entry)
-                            }
-                            Text(commandSummary(for: entry))
-                                .font(.app(.caption).monospaced())
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            Image(systemName: customIcon(for: entry))
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(id).font(.app(.body).weight(.medium))
+                                    transportBadge(for: entry)
+                                }
+                                Text(commandSummary(for: entry))
+                                    .font(.app(.caption).monospaced())
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer()
+                            if let session = mcpManager.sessions[id] {
+                                HStack(spacing: 4) {
+                                    Circle().fill(.green).frame(width: 8, height: 8)
+                                    Text("\(session.tools.count) tool\(session.tools.count == 1 ? "" : "s")")
+                                        .font(.app(.caption2).weight(.medium))
+                                        .foregroundStyle(.green)
+                                }
+                            } else if let err = mcpManager.startErrors[id] {
+                                HStack(spacing: 4) {
+                                    Circle().fill(.red).frame(width: 8, height: 8)
+                                    Text("error").font(.app(.caption2).weight(.medium)).foregroundStyle(.red)
+                                }
+                                .help(err)
+                            }
+                            Toggle("", isOn: Binding(
+                                get: { entry.isEnabled },
+                                set: { newValue in
+                                    var cfg = mcpManager.config
+                                    cfg.mcpServers[id]?.disabled = !newValue
+                                    try? mcpManager.saveConfig(cfg)
+                                    Task { await mcpManager.startEnabled() }
+                                }
+                            ))
+                            .labelsHidden().font(.app(.body))
                         }
-                        Spacer()
-                        if let session = mcpManager.sessions[id] {
-                            HStack(spacing: 4) {
-                                Circle().fill(.green).frame(width: 8, height: 8)
-                                Text("\(session.tools.count) tool\(session.tools.count == 1 ? "" : "s")")
-                                    .font(.app(.caption2).weight(.medium))
-                                    .foregroundStyle(.green)
-                            }
-                        } else if let err = mcpManager.startErrors[id] {
-                            HStack(spacing: 4) {
-                                Circle().fill(.red).frame(width: 8, height: 8)
-                                Text("error").font(.app(.caption2).weight(.medium)).foregroundStyle(.red)
-                            }
-                            .help(err)
+                        if mcpManager.sessions[id] == nil, let err = mcpManager.startErrors[id] {
+                            Label(L10n.text(err), systemImage: "exclamationmark.triangle.fill")
+                                .font(.app(.caption))
+                                .foregroundStyle(.red)
+                                .lineLimit(4)
                         }
-                        Toggle("", isOn: Binding(
-                            get: { entry.isEnabled },
-                            set: { newValue in
-                                var cfg = mcpManager.config
-                                cfg.mcpServers[id]?.disabled = !newValue
-                                try? mcpManager.saveConfig(cfg)
-                                Task { await mcpManager.startEnabled() }
-                            }
-                        ))
-                        .labelsHidden().font(.app(.body))
                     }
                     .padding(10)
                     .background(Color.secondary.opacity(0.06))
