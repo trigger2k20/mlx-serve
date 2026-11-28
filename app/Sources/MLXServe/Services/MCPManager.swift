@@ -111,6 +111,27 @@ final class MCPManager: ObservableObject, MCPToolRouting {
 
     /// Spawn every enabled server. Idempotent — already-connected servers are skipped.
     /// Failures are recorded in `startErrors` and surfaced in the UI; one bad server does not abort the rest.
+    /// Connect one server and record the session or the error.
+    private func startOne(id: String, entry: MCPServerEntry) async {
+        do {
+            let session: Session
+            switch entry.transport {
+            case .stdio:
+                session = try await spawnAndConnect(id: id, entry: entry)
+            case .http:
+                session = try await connectHTTP(id: id, entry: entry)
+            case .malformed:
+                throw MCPSpawnError.malformedEntry
+            }
+            sessions[id] = session
+            startErrors.removeValue(forKey: id)
+        } catch {
+            // Prefer LocalizedError.errorDescription so users see the friendly message
+            // (e.g. "MCP server exited before connecting…") rather than the raw enum form.
+            startErrors[id] = (error as? LocalizedError)?.errorDescription ?? "\(error)"
+        }
+    }
+
     func startEnabled() async {
         reloadConfig()
         isStarting = true
@@ -123,26 +144,28 @@ final class MCPManager: ObservableObject, MCPToolRouting {
             if !stillEnabled { startErrors.removeValue(forKey: id) }
         }
 
-        for (id, entry) in config.mcpServers where entry.isEnabled {
-            if sessions[id] != nil { continue }
-            do {
-                let session: Session
-                switch entry.transport {
-                case .stdio:
-                    session = try await spawnAndConnect(id: id, entry: entry)
-                case .http:
-                    session = try await connectHTTP(id: id, entry: entry)
-                case .malformed:
-                    throw MCPSpawnError.malformedEntry
+        // Servers start side by side: a turn used to wait for every handshake in
+        // a row (10 servers ≈ 10–20 s on the Mac alone). Servers bound for the
+        // sandbox guest stay in ONE lane, in order, so they never race the
+        // guest's boot; every other server gets a lane of its own.
+        let pending = config.mcpServers.filter { $0.value.isEnabled && sessions[$0.key] == nil }
+        let lanes = MCPStartPlan.lanes(
+            pending.map { item -> (id: String, guest: Bool) in
+                guard case .stdio = item.value.transport else { return (item.key, false) }
+                let where_ = MCPSpawnerRouter.destination(sandboxEnabled: AgentSandbox.shared.isEnabled,
+                                                          runOnHost: item.value.runOnHost ?? false)
+                return (item.key, where_ == .guest)
+            })
+        var running: [Task<Void, Never>] = []
+        for lane in lanes {
+            running.append(Task { @MainActor [weak self] in
+                for id in lane {
+                    guard let self, let entry = pending[id] else { return }
+                    await self.startOne(id: id, entry: entry)
                 }
-                sessions[id] = session
-                startErrors.removeValue(forKey: id)
-            } catch {
-                // Prefer LocalizedError.errorDescription so users see the friendly message
-                // (e.g. "MCP server exited before connecting…") rather than the raw enum form.
-                startErrors[id] = (error as? LocalizedError)?.errorDescription ?? "\(error)"
-            }
+            })
         }
+        for task in running { await task.value }
         // Tear down any servers that were enabled before but are now disabled or removed.
         for id in sessions.keys where (config.mcpServers[id]?.isEnabled ?? false) == false {
             await stop(id: id)

@@ -80,6 +80,9 @@ struct MCPServerEntry: Codable, Equatable {
     /// Run this stdio server on the Mac even while the Agent Sandbox is on. For
     /// servers the user trusts that need the Mac (a venv, an app bundle).
     var runOnHost: Bool?
+    /// Run this server's tools without the "Allow this tool call?" dialog in
+    /// chat. For servers the user trusts that only read (a clock, a search).
+    var autoApprove: Bool?
     /// Keys inside this entry that this build does not model: another MCP host's
     /// fields, or ones a newer release added. save() rewrites the file whole.
     var extra: [String: JSONValue] = [:]
@@ -87,7 +90,7 @@ struct MCPServerEntry: Codable, Equatable {
     init(command: String? = nil, args: [String]? = nil, url: String? = nil,
          headers: [String: String]? = nil, type: String? = nil,
          env: [String: String]? = nil, disabled: Bool? = nil, cwd: String? = nil,
-         runOnHost: Bool? = nil) {
+         runOnHost: Bool? = nil, autoApprove: Bool? = nil) {
         self.command = command
         self.args = args
         self.url = url
@@ -97,10 +100,11 @@ struct MCPServerEntry: Codable, Equatable {
         self.disabled = disabled
         self.cwd = cwd
         self.runOnHost = runOnHost
+        self.autoApprove = autoApprove
     }
 
     private enum CodingKeys: String, CodingKey, CaseIterable {
-        case command, args, url, headers, type, env, disabled, cwd, runOnHost
+        case command, args, url, headers, type, env, disabled, cwd, runOnHost, autoApprove
     }
 
     init(from decoder: Decoder) throws {
@@ -114,6 +118,7 @@ struct MCPServerEntry: Codable, Equatable {
         disabled = try c.decodeIfPresent(Bool.self, forKey: .disabled)
         cwd = try c.decodeIfPresent(String.self, forKey: .cwd)
         runOnHost = try c.decodeIfPresent(Bool.self, forKey: .runOnHost)
+        autoApprove = try c.decodeIfPresent(Bool.self, forKey: .autoApprove)
         extra = try decoder.container(keyedBy: DynamicCodingKey.self)
             .unmodelled(known: Set(CodingKeys.allCases.map(\.stringValue)))
     }
@@ -129,6 +134,7 @@ struct MCPServerEntry: Codable, Equatable {
         try c.encodeIfPresent(disabled, forKey: .disabled)
         try c.encodeIfPresent(cwd, forKey: .cwd)
         try c.encodeIfPresent(runOnHost, forKey: .runOnHost)
+        try c.encodeIfPresent(autoApprove, forKey: .autoApprove)
         var dynamic = encoder.container(keyedBy: DynamicCodingKey.self)
         try dynamic.encodeUnmodelled(extra, known: Set(CodingKeys.allCases.map(\.stringValue)))
     }
@@ -306,5 +312,32 @@ enum MCPConfigStore {
         let parent = (path as NSString).deletingLastPathComponent
         try? FileManager.default.createDirectory(atPath: parent, withIntermediateDirectories: true)
         try out.data(using: .utf8)!.write(to: URL(fileURLWithPath: path), options: .atomic)
+    }
+}
+
+extension MCPConfig {
+    /// Whether a namespaced MCP tool call (`<server>__<tool>`) may run without
+    /// asking: its server is enabled and marked `autoApprove`. The longest
+    /// matching server id wins, so a server named `a__b` is never mistaken for
+    /// `a`. Built-in tools (no server prefix) never match.
+    func autoApproves(toolName: String) -> Bool {
+        let match = mcpServers
+            .filter { toolName.hasPrefix($0.key + "__") }
+            .max { $0.key.count < $1.key.count }
+        guard let entry = match?.value else { return false }
+        return entry.isEnabled && entry.autoApprove == true
+    }
+}
+
+/// How `MCPManager.startEnabled` groups servers into lanes that start side by
+/// side. Each Mac or HTTP server gets its own lane; every server bound for the
+/// sandbox guest shares ONE lane, started in order, so they never race the
+/// guest's boot.
+enum MCPStartPlan {
+    static func lanes(_ servers: [(id: String, guest: Bool)]) -> [[String]] {
+        var lanes = servers.filter { !$0.guest }.map { [$0.id] }
+        let guest = servers.filter(\.guest).map(\.id)
+        if !guest.isEmpty { lanes.append(guest) }
+        return lanes
     }
 }

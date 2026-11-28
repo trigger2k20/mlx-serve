@@ -550,6 +550,8 @@ final class VoiceModeController: ObservableObject {
     /// the panel/orb calls `resolve(_:)`.
     func approvalDecision(for tc: APIClient.ToolCall) async -> Bool {
         if autoApproveTools { return true }
+        // A server the user marked `"autoApprove": true` in mcp.json.
+        if MCPConfigStore.load().autoApproves(toolName: tc.name) { return true }
         let choice: ToolApprovalChoice = await withCheckedContinuation { cont in
             pendingApproval = ToolApprovalRequest(
                 toolName: tc.name,

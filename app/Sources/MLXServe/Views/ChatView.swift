@@ -4216,6 +4216,8 @@ struct ChatDetailView: View {
         // worth an approval interruption (docs-only mode has no other tools).
         if tc.name == "searchDocuments" { return true }
         if toolAllowList.allowsAll(sessionId) { return true }
+        // A server the user marked `"autoApprove": true` in mcp.json.
+        if mcpManager.config.autoApproves(toolName: tc.name) { return true }
         let choice: ToolApprovalChoice = await withCheckedContinuation { (cont: CheckedContinuation<ToolApprovalChoice, Never>) in
             pendingApproval = ToolApprovalRequest(
                 toolName: tc.name,
