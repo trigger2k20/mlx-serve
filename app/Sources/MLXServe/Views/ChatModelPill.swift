@@ -19,6 +19,10 @@ struct ChatModelPill: View {
 
     @EnvironmentObject private var downloads: DownloadManager
 
+    /// Models whose unload this picker asked for and the server hasn't
+    /// confirmed yet — the row greys out instead of taking a second click.
+    @State private var unloadingIds: Set<String> = []
+
     /// Hard cap on the name's width. The pill's size is what keeps it safe in
     /// the toolbar, so this is a contract, not a nicety.
     private static let maxNameWidth: CGFloat = 210
@@ -252,6 +256,33 @@ struct ChatModelPill: View {
                 row(title: AppleFoundationChat.displayName, tag: ChatModelSelection.appleTag)
             }
         }
+        // What THIS Mac holds in memory, each with an unload — the tray's
+        // "In Memory" list and eject, reachable from where the model is
+        // picked. The registry keeps the stub, so the next message to an
+        // unloaded model loads it again.
+        let resident = Self.unloadTargets(resident: server.residentModels,
+                                          chatModelName: server.residentChatModel?.name)
+        if !resident.isEmpty {
+            Section(L10n.text("In Memory")) {
+                ForEach(resident, id: \.name) { info in
+                    Button {
+                        unload([info.name])
+                    } label: {
+                        Label(L10n.format("Unload %@", Self.unloadTitle(info)),
+                              systemImage: "eject").font(.app(.body))
+                    }
+                    .disabled(unloadingIds.contains(info.name))
+                }
+                if resident.count > 1 {
+                    Button {
+                        unload(resident.map(\.name))
+                    } label: {
+                        Label(L10n.text("Unload All"), systemImage: "eject.fill").font(.app(.body))
+                    }
+                    .disabled(resident.allSatisfy { unloadingIds.contains($0.name) })
+                }
+            }
+        }
         Divider()
         Button {
             // A MODE of this window now, not a window of its own — so the
@@ -261,6 +292,40 @@ struct ChatModelPill: View {
             appState.showModels()
         } label: { Text("Manage Models…")
             .font(.app(.body)) }
+    }
+
+    /// The rows the "In Memory" section offers: the resident models of this
+    /// Mac (`ServerManager.residentModels` — LAN and provider entries can't be
+    /// ejected from here), the chat's own model first, the rest by name so the
+    /// menu doesn't reshuffle between polls.
+    static func unloadTargets(resident: [ModelInfo], chatModelName: String?) -> [ModelInfo] {
+        resident.sorted { a, b in
+            let ra = a.name == chatModelName ? 0 : 1
+            let rb = b.name == chatModelName ? 0 : 1
+            return ra != rb ? ra < rb : a.name < b.name
+        }
+    }
+
+    /// Readable name plus the memory it holds, so the row says what an
+    /// unload gives back.
+    static func unloadTitle(_ info: ModelInfo) -> String {
+        let name = ModelDisplayName.pretty(info.name)
+        guard info.bytesResident > 0 else { return name }
+        return "\(name) · \(MemoryInfo.format(Int64(clamping: info.bytesResident)))"
+    }
+
+    /// The same eject as the tray: the server waits for in-flight requests,
+    /// frees the model, and `unloadModel` refreshes the list afterwards.
+    private func unload(_ ids: [String]) {
+        let ids = ids.filter { !unloadingIds.contains($0) }
+        guard !ids.isEmpty else { return }
+        unloadingIds.formUnion(ids)
+        Task {
+            for id in ids {
+                try? await server.unloadModel(id: id)
+                unloadingIds.remove(id)
+            }
+        }
     }
 
     private func row(title: String, tag: String) -> some View {
