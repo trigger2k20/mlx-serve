@@ -2582,3 +2582,8 @@
 "Monitoring" = "监控";
 "Server is not running" = "服务器未运行";
 "Start the server to see its live metrics." = "启动服务器以查看实时指标。";
+"Hidden (no extra cost)" = "隐藏层（无额外开销）";
+"Logits (slower)" = "Logits（较慢）";
+"Adaptive (slower)" = "自适应（较慢）";
+"Off (Default)" = "关闭（默认）";
+"Custom (kept)" = "自定义（保留）";

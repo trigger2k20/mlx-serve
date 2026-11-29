@@ -2514,3 +2514,8 @@
 "Monitoring" = "모니터링";
 "Server is not running" = "서버가 실행 중이 아닙니다";
 "Start the server to see its live metrics." = "실시간 지표를 보려면 서버를 시작하세요.";
+"Hidden (no extra cost)" = "숨김(추가 비용 없음)";
+"Logits (slower)" = "로짓(더 느림)";
+"Adaptive (slower)" = "적응형(더 느림)";
+"Off (Default)" = "끔(기본값)";
+"Custom (kept)" = "사용자 지정(유지됨)";
