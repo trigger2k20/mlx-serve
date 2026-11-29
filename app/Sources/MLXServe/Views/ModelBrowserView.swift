@@ -478,6 +478,7 @@ private struct RecommendedModelTableRow: View {
         .padding(.vertical, 9)
         .background(isRecommended ? Color.accentColor.opacity(0.07) : Color.clear)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
+        .remoteModelContextMenu(repoId: pick.repoId, title: pick.name, card: $card)
     }
 
     /// The memory column: how much RAM the model needs, and a colored badge for
@@ -1132,6 +1133,7 @@ private struct MediaModelRow<Preset: MediaModelPreset>: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
+        .remoteModelContextMenu(repoId: bundle.primaryRepo, title: preset.name, card: $card)
     }
 
     @ViewBuilder
@@ -1514,6 +1516,7 @@ private struct ModelBrowserRow: View {
         .padding(.vertical, 6)
         .opacity(disabled ? 0.4 : 1.0)
         .sheet(item: $card) { ModelDetailSheet(request: $0) }
+        .remoteModelContextMenu(repoId: model.id, title: model.modelName, card: $card)
     }
 
     private var fitnessColor: Color {
@@ -1999,6 +2002,46 @@ private struct OverrideBadgeStrip: View {
             }
         }
         .frame(width: ModelBrowserMetrics.localSettingsWidth, alignment: .leading)
+    }
+}
+
+// MARK: - Remote Model Context Menu
+
+/// Right-click menu for a row whose model is not on this Mac yet: Recommended
+/// picks, Discover results and Media presets. My Models rows had a menu and
+/// these had none, so the only way to the model card was the small name link
+/// and there was no way to copy a repo id at all.
+///
+/// It offers what needs no local files. Reveal, Copy Path, Cancel Download and
+/// Delete stay on the My Models row, where there is a folder to act on.
+private struct RemoteModelContextMenu: ViewModifier {
+    let repoId: String
+    let title: String
+    @Binding var card: ModelCardRequest?
+
+    func body(content: Content) -> some View {
+        content
+            // The whole row answers the right-click, not just its text.
+            .contentShape(Rectangle())
+            .contextMenu {
+                Button { card = ModelCardRequest(repoId: repoId, title: title) } label: { Text("Model Details\u{2026}")
+                    .font(.app(.body)) }
+                if let url = ModelCard.pageURL(repoId: repoId) {
+                    Button { NSWorkspace.shared.open(url) } label: { Text("Open on Hugging Face")
+                        .font(.app(.body)) }
+                }
+                Button {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(repoId, forType: .string)
+                } label: { Text("Copy Model ID")
+                    .font(.app(.body)) }
+            }
+    }
+}
+
+private extension View {
+    func remoteModelContextMenu(repoId: String, title: String, card: Binding<ModelCardRequest?>) -> some View {
+        modifier(RemoteModelContextMenu(repoId: repoId, title: title, card: card))
     }
 }
 

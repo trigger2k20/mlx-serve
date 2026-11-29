@@ -123,4 +123,28 @@ final class ModelRowActionsTests: XCTestCase {
         XCTAssertFalse(text.contains("externaldrive.badge.icloud"),
                        "the mystery badge is back")
     }
+
+    /// Recommended, Discover and Media rows list models that are not on this
+    /// Mac yet. They get the menu items that need no local files, and none of
+    /// the ones that do.
+    func testRowsForModelsNotOnThisMacGetTheirOwnContextMenu() throws {
+        let src = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Sources/MLXServe/Views/ModelBrowserView.swift")
+        let text = try String(contentsOf: src, encoding: .utf8)
+        for call in [".remoteModelContextMenu(repoId: pick.repoId,",
+                     ".remoteModelContextMenu(repoId: bundle.primaryRepo,",
+                     ".remoteModelContextMenu(repoId: model.id,"] {
+            XCTAssertTrue(text.contains(call), "a row lost its menu: \(call)")
+        }
+        let start = try XCTUnwrap(text.range(of: "private struct RemoteModelContextMenu"))
+        let end = try XCTUnwrap(text.range(of: "private extension View", range: start.upperBound..<text.endIndex))
+        let menu = String(text[start.lowerBound..<end.lowerBound])
+        for item in ["Model Details\\u{2026}", "Open on Hugging Face", "Copy Model ID"] {
+            XCTAssertTrue(menu.contains(item), "the menu lost \(item)")
+        }
+        for item in ["Show in Finder", "Copy Path", "Cancel Download", "Delete"] {
+            XCTAssertFalse(menu.contains("Text(\"\(item)"), "\(item) needs files this row does not have")
+        }
+    }
 }
