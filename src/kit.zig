@@ -36,6 +36,8 @@ pub const mlx_ops = @import("mlx/ops.zig");
 pub const mlx_array = @import("mlx/array.zig");
 /// The server's leveled log: a plugin's lines go to stderr and the server's log file like the blocks' own.
 pub const log = @import("sdk/util/log.zig");
+/// The host's tokenizer (`tokenizer.json`, tiktoken), as the built-in plugins load it.
+pub const tokenizer = @import("sdk/tokenizer/tokenizer.zig");
 /// The op scope over mlx-c (`mlx/scope.zig`): a forward's intermediates kept in the scope and freed together.
 pub const mlx_scope = @import("mlx/scope.zig");
 /// What the machine has and how loaded it is (`sdk/util/system.zig`): memory, memory pressure, CPU and GPU load, GPU
@@ -58,6 +60,8 @@ pub const foreign = @import("sdk/quant/foreign.zig");
 /// KDA-hybrid base (`kda_hybrid`: GLM-5.3-Flash's and Ling 3.0's trunk, KDA layer, slots and table glue).
 pub const bases = struct {
     pub const run = @import("sdk/bases/run.zig");
+    /// Another model plugin's trunk run by this plugin (`Trunk.parseVia`: the host's table for the pack).
+    pub const trunk = @import("sdk/bases/trunk.zig");
     pub const kda_hybrid = @import("sdk/bases/kda_hybrid/kda_hybrid.zig");
     pub const blocks = struct {
         pub const compiled = @import("sdk/bases/blocks/compiled.zig");

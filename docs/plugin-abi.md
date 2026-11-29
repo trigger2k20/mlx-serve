@@ -577,6 +577,7 @@ One forward. `tokens` holds `rows` tokens per slot, slot after slot; `slots`, `p
 | `top_k` | `u32` | `0` | A native drafter's `step_group`: the request's sampling filter (`top_k` 0 = disabled, `top_p` 1 = off, `min_p` 0 = off). Read them only when `size` reaches them. |
 | `top_p` | `f32` | `1.0` |  |
 | `min_p` | `f32` | `0.0` |  |
+| `bidirectional` | `bool` | `false` | A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it. |
 
 ### `Ablation` (extern struct)
 
@@ -1475,6 +1476,11 @@ One custom kernel as mlx-c's `mlx_fast_{metal,cuda}_kernel_new` takes it. The ca
 | `gpu` | `*const HostGpu` |  |  |
 | `ane` | `?*const HostAne` | `null` | The Neural Engine; read it through `aneOf`, which also answers null for a host older than this field. |
 | `quant_claimant` | `?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable` | `null` | The outside quant table the host loaded that claims a pack's quantization block `block_json` of `config_json`: the highest claim; null when none claims or two tie (the host logs a tie by name). A model plugin's own dylib holds no quant table, so its loads ask here (`outside.Format.open`). Read it through `quantClaimantOf`, which also answers null for a host older than this field. Any thread. |
+| `model_claimant` | `?*const fn (ctx: ?*anyopaque, model_type: Str, config_json: Str, dir: *const common.PackDir) callconv(.c) ?*const model.ModelTable` | `null` | The model table that serves the pack in `dir` (its `model_type` and `config_json`): a loaded outside model plugin that wins it over the built-ins, else the built-in that claims it; null when none claims or two tie. A plugin that runs another model's trunk itself (`Trunk.parseVia`) asks here: its own dylib holds no model table. Read it through `modelClaimantOf`, which also answers null for a host older than this field. Any thread. |
+
+### `modelClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, model_type: Str, config_json: Str, dir: *const common.PackDir) callconv(.c) ?*const model.ModelTable`
+
+`h.model_claimant`, or null where the host has none or predates it (its `size` ends before the field).
 
 ### `quantClaimantOf(h: *const Host) ?*const fn (ctx: ?*anyopaque, block_json: Str, config_json: Str) callconv(.c) ?*const quant.QuantTable`
 

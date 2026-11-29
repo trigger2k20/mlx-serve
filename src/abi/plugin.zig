@@ -632,6 +632,9 @@ pub const Forward = extern struct {
     top_k: u32 = 0,
     top_p: f32 = 1.0,
     min_p: f32 = 0.0,
+    /// A whole prompt from position 0 whose full-attention layers read every row, not causally (a decision readout's
+    /// bidirectional prompt); recurrent layers stay causal. Read it only when `size` reaches it.
+    bidirectional: bool = false,
 };
 
 /// Directional ablation (Arditi et al. 2024): slot i's forward removes `strengths[i]` times the component along its

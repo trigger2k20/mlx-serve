@@ -234,7 +234,8 @@ fn soloRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array 
     var view = try kv.append(c, k, v, 0);
     defer kv.release(c, &view);
     const dv = kv.dense(view);
-    const mode: []const u8 = if (c.wide()) "causal" else "";
+    const causal = c.wide() and !c.bidirectional;
+    const mode: []const u8 = if (causal) "causal" else "";
     const none = Array{ .ctx = null };
     var out: ?Array = null;
     // A tree's rows read their own ancestors' keys only (the packed kernels read a chain).
@@ -248,7 +249,8 @@ fn soloRead(c: *Ctx, q: Array, k: Array, v: Array, s: c_int, scale: f32) !Array 
     if (out) |o| return o;
     if (try row_exact.attendFixed(c.row_exact, g, q, dv.k, dv.v, scale, s, null)) |o| return o;
     if (try row_exact.attend(c.row_exact, g, q, dv.k, dv.v, scale, s)) |o| return o;
-    if (c.wide()) {
+    if (c.bidirectional and c.wide()) return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "", none, none, sdpa.sdpaForceFused(q, dv.k) });
+    if (causal) {
         if (try own(g, try attn256.fusedSdpa256Prefill(g.s, q, dv.k, dv.v, scale, 0))) |o| return o;
         if (try own(g, try sdpa.splitCausalSdpa(g.s, q, dv.k, dv.v, scale))) |o| return o;
         return g.call(mlx.mlx_fast_scaled_dot_product_attention, .{ q, dv.k, dv.v, scale, "causal", none, none, sdpa.sdpaForceFused(q, dv.k) });
