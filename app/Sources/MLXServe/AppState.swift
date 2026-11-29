@@ -20,6 +20,8 @@ class AppState: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     @Published var downloads = DownloadManager()
     @Published var localModels: [LocalModel] = []
+    /// The last scan, before the server's rows mark what it serves each pack as (`withServedModalities`).
+    private var scannedModels: [LocalModel] = []
 
     private let libraryRefresher = ModelLibraryRefresher()
     /// Chat is answered by Apple's on-device model rather than the server.
@@ -656,6 +658,14 @@ class AppState: ObservableObject {
         server.objectWillChange
             .sink { [weak self] _ in self?.objectWillChange.send() }
             .store(in: &cancellables)
+        // An outside plugin's decision pack is told apart only by the server's row for it.
+        server.$allModels
+            .sink { [weak self] rows in
+                guard let self else { return }
+                let marked = LocalModel.withServedModalities(self.scannedModels, rows: rows)
+                if marked != self.localModels { self.localModels = marked }
+            }
+            .store(in: &cancellables)
         // Same forwarding for the agent store: the chat chip and the tray picker
         // observe AppState, not the store, so a newly created or renamed agent
         // has to reach them without waiting for an unrelated publish.
@@ -861,7 +871,8 @@ class AppState: ObservableObject {
     }
 
     private func adoptDiscoveredModels(_ models: [LocalModel]) {
-        localModels = models
+        scannedModels = models
+        localModels = LocalModel.withServedModalities(models, rows: server.allModels)
         // Auto-select a base model if none selected or the current selection is
         // invalid. Drafters and media / non-chat models never get auto-picked —
         // they aren't loadable as the primary chat model (must match the tray
