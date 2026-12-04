@@ -6,19 +6,19 @@ pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
 pub const env = @import("env.zig");
 comptime {
-    _ = @import("plugins/registry_test_core.zig");
+    _ = @import("plugins/registry_test_core_llama.zig");
     @import("plugin_host_check.zig").reexports(@This());
 }
 
-/// The test process caps MLX's buffer pool as the server's `main` does; `build/test_runner.zig` calls it first.
+/// The test process's setup (`test_process.zig`); `build/test_runner.zig` calls it first.
 export fn msv_test_process_init() void {
-    // MLX v0.33 routes a large affine qmm to an int8 MMA path; the kernel contract's `replaced` baselines
-    // are byte-equal to the fp NAX qmm, so pin MLX to the fp path for the whole test process.
-    env.set(.MLX_ENABLE_INT8_QMM, "0");
-    @import("mlx/state.zig").applyMlxCacheLimit();
+    @import("test_process.zig").init();
+    // Every `Shared` cell, which the kit-built dylibs the tests load bind to.
+    @import("shared_all.zig").keep();
 }
 
 test {
+    _ = @import("test_process.zig");
     _ = @import("host/media_jobs/plugin/served.zig");
     _ = @import("host/media_jobs/plugin/engine.zig");
     _ = @import("sdk/vision/qwen_vision_test.zig");
@@ -31,12 +31,14 @@ test {
     _ = @import("host/plugin_ane.zig");
     _ = @import("sdk/util/os_mutex.zig");
     _ = @import("sdk/util/crt.zig");
+    _ = @import("sdk/util/large_page_allocator.zig");
     _ = @import("sdk/util/rtfmt.zig");
     _ = @import("env.zig");
     _ = @import("sdk/util/win_io.zig");
     _ = @import("version.zig");
     _ = @import("mlx/ops.zig");
     _ = @import("mlx/kernels.zig");
+    _ = @import("mlx/pool.zig");
     _ = @import("sdk/bases/bases.zig");
     _ = @import("engines/mlx/plugin/audit.zig");
     _ = @import("host/chat/chat.zig");
@@ -62,6 +64,7 @@ test {
     _ = @import("host/engines/prompt.zig");
     _ = @import("engines/mlx/runtime/engine_load.zig");
     _ = @import("host/chat/format_corpus_test.zig");
+    _ = @import("host/chat/jinja_conformance_test.zig");
     _ = @import("host/chat/tool_traffic_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_lookup.zig");
@@ -108,6 +111,13 @@ test {
     _ = @import("sdk/bases/kda_hybrid/cuts_test.zig");
     _ = @import("sdk/tokenizer/tokenizer.zig");
     _ = @import("engines/mlx/cache/prefix_cache.zig");
+    _ = @import("engines/mlx/cache/peer_wire.zig");
+    _ = @import("engines/mlx/cache/peer_transfer.zig");
+    _ = @import("engines/mlx/cache/peer_kv.zig");
+    _ = @import("engines/mlx/cache/pack_identity.zig");
+    _ = @import("engines/mlx/cache/boundary.zig");
+    _ = @import("engines/mlx/cache/ssd/session_index.zig");
+    _ = @import("host/api/cache_rdma.zig");
     _ = @import("engines/mlx/cache/restore_dump.zig");
     _ = @import("host/metrics/metrics.zig");
     _ = @import("sdk/util/system.zig");
@@ -116,6 +126,8 @@ test {
     _ = @import("engines/mlx/cache/ssd/writer.zig");
     _ = @import("host/registry/discovery.zig");
     _ = @import("host/registry/stub_cache.zig");
+    _ = @import("host/registry/served_context.zig");
+    _ = @import("host/registry/served_stub.zig");
     _ = @import("host/registry/pack_dir.zig");
     _ = @import("host/registry/registry.zig");
     _ = @import("engines/mlx/scheduler.zig");

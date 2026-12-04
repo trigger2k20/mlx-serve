@@ -191,6 +191,16 @@ pub const RootDefaulting = struct {
     has_explicit_model: bool,
 };
 
+/// The absolute, folded form of a `--model` path. The MLX plugin seam
+/// (`FsPackDir`) is absolute-only and refuses a relative one as
+/// "pack dir unreadable"; the embedded GGUF engines resolve it off the
+/// cwd — same flag, two answers. main.zig resolves once so every engine and
+/// the registry's identity keys see the one name discovery would register;
+/// a refusal then names the absolute path it actually looked for.
+pub fn absolutizeModelPath(a: std.mem.Allocator, cwd: []const u8, path: []const u8) ![]u8 {
+    return std.fs.path.resolveAlloc(a, &.{ cwd, path });
+}
+
 /// Should an unspecified `--model-dir` fall back to `~/.mlx-serve/models`?
 ///
 /// That path is already the single source of truth everywhere else — `pull`
@@ -692,7 +702,7 @@ pub fn cmdList(allocator: std.mem.Allocator, io: std.Io) !void {
     defer allocator.free(root);
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &out_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout_w.interface;
     defer w.flush() catch {};
 
@@ -921,7 +931,7 @@ pub fn runRepl(allocator: std.mem.Allocator, io: std.Io, port: u16) !void {
     defer allocator.free(chat_url);
 
     var out_buf: [4096]u8 = undefined;
-    var stdout_w = std.Io.File.stdout().writer(io, &out_buf);
+    var stdout_w = std.Io.File.stdout().writerStreaming(io, &out_buf);
     const w = &stdout_w.interface;
     try w.writeAll("\n>>> chat is live — /bye to exit\n");
     try w.flush();
@@ -1480,6 +1490,23 @@ test "chooseGgufGroup: an exact quant tag wins over a longer one; no GGUF ignore
     var p3 = "model.safetensors".*;
     const mlx = [_]RepoFile{.{ .path = &p3, .size = 1 }};
     try testing.expect((try chooseGgufGroup(testing.allocator, io, &mlx, "8bit", stderr_reporter)) == null);
+}
+
+test "absolutizeModelPath: absolute wins; relatives fold off the cwd" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    try testing.expectEqualStrings("/models/x", try absolutizeModelPath(a, "/cwd", "/models/x"));
+    try testing.expectEqualStrings("/cwd/models/x", try absolutizeModelPath(a, "/cwd", "models/x"));
+    try testing.expectEqualStrings("/cwd/models/x", try absolutizeModelPath(a, "/cwd", "./models/x"));
+    try testing.expectEqualStrings("/cwd/x", try absolutizeModelPath(a, "/cwd", ".//x"));
+    try testing.expectEqualStrings("/cwd", try absolutizeModelPath(a, "/cwd", "."));
+    try testing.expectEqualStrings("/cwd", try absolutizeModelPath(a, "/cwd", "./"));
+    try testing.expectEqualStrings("/cwd", try absolutizeModelPath(a, "/cwd", ""));
+    // Registry identity: a relative ".." or "." must fold to the same name
+    // discovery registers for the same pack under --model-dir.
+    try testing.expectEqualStrings("/cwd/packs/x", try absolutizeModelPath(a, "/cwd/deep", "../packs/x"));
+    try testing.expectEqualStrings("/cwd/a/b", try absolutizeModelPath(a, "/cwd", "a/./b"));
 }
 
 test "pickMtpSidecar: the head quantized like the trunk, else the smallest" {

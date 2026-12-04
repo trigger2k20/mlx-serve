@@ -400,6 +400,15 @@ final class MCPManager: ObservableObject, MCPToolRouting {
         return Session(id: id, client: client, tools: listed)
     }
 
+    /// A command not found where it runs. In the guest, a path names a file on the Mac (a venv, a
+    /// node_modules bin, an app bundle) the guest can't see; anything else is a missing install.
+    nonisolated static func missingCommandError(_ command: String, inGuest: Bool) -> MCPSpawnError {
+        if inGuest, command.hasPrefix("/") || command.hasPrefix("~/") {
+            return .hostPathInSandbox(command: command)
+        }
+        return .commandNotFound(command: command, hint: installHint(for: command))
+    }
+
     /// Spawn one server, connect over stdio, perform handshake, list tools.
     ///
     /// WHERE it spawns is decided by `MCPSpawnerRouter`: on the host when the
@@ -412,17 +421,15 @@ final class MCPManager: ObservableObject, MCPToolRouting {
             throw MCPSpawnError.malformedEntry
         }
         let args = entry.args ?? []
-        let spawner = MCPSpawnerRouter.spawner(sandboxEnabled: AgentSandbox.shared.isEnabled,
-                                               runOnHost: entry.runOnHost ?? false)
+        let sandboxed = AgentSandbox.shared.isEnabled
+        let runOnHost = entry.runOnHost ?? false
+        let spawner = MCPSpawnerRouter.spawner(sandboxEnabled: sandboxed, runOnHost: runOnHost)
 
         // Pre-flight: confirm the command exists WHERE IT WILL RUN. Cheaper and clearer than letting
         // the shell fail with `command not found` and waiting 30s for the MCP handshake to time out.
-        let exists = await spawner.commandExists(command)
-        if !exists, spawner is GuestMCPSpawner, GuestMCPSpawner.isHostPath(command) {
-            throw MCPSpawnError.hostPathInSandbox(command: command)
-        }
-        if !exists {
-            throw MCPSpawnError.commandNotFound(command: command, hint: Self.installHint(for: command))
+        if !(await spawner.commandExists(command)) {
+            let inGuest = MCPSpawnerRouter.destination(sandboxEnabled: sandboxed, runOnHost: runOnHost) == .guest
+            throw Self.missingCommandError(command, inGuest: inGuest)
         }
 
         // cwd resolution order: per-entry `cwd` in mcp.json > the active chat session's working dir
@@ -533,7 +540,7 @@ final class MCPManager: ObservableObject, MCPToolRouting {
                         }
                         return
                     }
-                    try? await Task.sleep(nanoseconds: 100_000_000)
+                    try? await Task.sleep(nanoseconds: 25_000_000)
                 }
             }
             // Belt-and-suspenders: hard cap in case neither path fires (process is alive but

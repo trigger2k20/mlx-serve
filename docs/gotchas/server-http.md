@@ -182,6 +182,13 @@ Defect: per-event clients rendered the ending twice (two "Stopped" banners in th
 chunk re-sent `finish_reason` + `finish_details`; completions put usage on the finish chunk. Fix: `sendSSEUsageChunk`:
 `"choices":[]`, `usage` + `timings` only. Guard: `tests/test_loop_stop_signal.sh` [2], [4].
 
+### `plugin check` into a log file kept only its last line
+Defect: `mlx-serve plugin check ... > log 2>&1` lost "passes the conformance suite" and the head of the stderr lines.
+Cause: `std.Io.File.stdout().writer` is POSITIONAL from byte 0; `out` opened one per line, so each line was a `pwrite`
+at offset 0 over the last. A pipe or a terminal is unseekable, so the writer fell back to streaming and hid it. Fix:
+every stdout writer is `writerStreaming` (writes at the descriptor's offset, after what stderr or the shell wrote).
+Guard: lint pins `!stdout().writer(` / `!stderr().writer(`; `tests/test_plugin_kit.sh` [2] checks into a file.
+
 ## Logprobs
 
 ### Logprobs were misleading, not missing
@@ -231,10 +238,10 @@ too. Tell: `OS_REASON_JETSAM` in `log show`. Guard: the `RAM:` tests in `host/re
 
 ### Auto-context is pinned at load, with headroom
 Defect: the advertised context drifted per request with system load (agent CLIs read it once); an omitted `max_tokens`
-silently capped at 4096 under auto-context. Fix: `pinAutoContext` at load; the 85% margin applies to the memory
+silently capped at 4096 under auto-context. Fix: the context is decided once at load (now `served_context.zig`); the 85% margin applies to the memory
 ceiling only, never the model's own max; `clampMaxTokens` and `omittedMaxTokensDefault` take the effective context.
 Never gate on the raw `--ctx-size`; ask `getEffectiveContextLength`. Client side the app writes the advertised window
-verbatim into agent configs, including Claude Code's `CLAUDE_CODE_MAX_CONTEXT_TOKENS`. Guard: `autoContextFor` tests,
+verbatim into agent configs, including Claude Code's `CLAUDE_CODE_MAX_CONTEXT_TOKENS`. Guard: `context.zig`'s unrecorded-context tests,
 `AgentBudgetTests`.
 
 ### The GPU ceiling must see external memory pressure (#64)
@@ -456,6 +463,18 @@ only roll back within a small snapshot window, so nothing was trimmed while `pos
 shim clears memory and `sync` cold-prefills. Every hybrid GGUF arch was exposed; the PLD attribution was a
 coincidence. Guard: `llama: re-sync after a long generated tail is a cold decode` (needs a hybrid `LLAMA_TEST_MODEL`).
 
+### llama.cpp rendered a control token as nothing, so Inkling's reasoning landed in the answer
+Defect: an Inkling 2 GGUF on llama.cpp answered with its thinking and its reply run together in `content`. Cause: the
+shim decoded pieces with `special=false`, so `<|end_message|>` and the other channel markers came out empty and the
+host's channel split never saw them (the MLX path hands them over as text). Fix: `special=true`, end of generation
+left empty by the bridge. Guard: `llama bridge: a channel marker renders its text ...` (real GGUF, env-gated).
+
+### A llama.cpp bump moved the MTP head's input and aborted every MTP GGUF
+Defect: after `b12110` -> `b12774` a Qwen3.8 GGUF aborted on its first prompt (`GGML_ASSERT ... embd_state`). Cause:
+the MTP context now reads the target's hidden state as a state embedding (`llama_batch_ext_set_embd_state`); the shim
+still set it as a token embedding. Fix: both MTP writes use `set_embd_state`. Guard: the llama adapter contract on an
+MTP GGUF (`MLX_SERVE_TEST_LLAMA_GGUF`); run it with one whenever the pin moves.
+
 ## Admission, budgets and long context
 
 ### A chained video render finished and died at the socket (#283)
@@ -648,8 +667,13 @@ bounds the inter-token gap, not 4-way aggregate throughput. Guard: `tests/test_p
 
 ### The load preflight never saw the GPU limit
 Defect: with `iogpu.wired_limit_mb` at 36 GB, a 70 GB pack passed the preflight, failed warmup and refused every
-request. Fix: available = min(free, `maxRecommendedWorkingSet()`) at both preflight sites. Embedded engines keep their
-own open-time failure. Guard: `effectiveAvailableBytes is capped by the GPU working-set limit`.
+request. It came back when the forced GPU ceiling (`--memory-preset`, `--gpu-ceiling-gib`) became the reading every bill
+takes: a preset for a 256 GB Mac on a 128 GB one lifted the cap, the slot rows and the served context past Metal's
+working set. Cause: the cap lived at the preflight's call site, not in the reader. Fix: available = min(free, the
+working set) at both preflight sites, and the one reader (`memory_ceiling.deviceWorkingSet`) is the smaller of the forced
+ceiling and Metal's working set, with one warning when a flag asks for more. Embedded engines keep their own open-time
+failure. Guards: `effectiveAvailableBytes is capped by the GPU working-set limit`, `a forced ceiling above this Mac's
+Metal working set plans with the Mac's`.
 
 ### Tokenizer-derived config is set in one place
 Defect: app-loaded models placed every image at the prompt's end. Cause: the user-turn marker and LFM2 image tokens

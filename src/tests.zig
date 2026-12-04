@@ -13,15 +13,15 @@ comptime {
     @import("plugin_host_check.zig").reexports(@This());
 }
 
-/// The test process caps MLX's buffer pool as the server's `main` does; `build/test_runner.zig` calls it first.
+/// The test process's setup (`test_process.zig`); `build/test_runner.zig` calls it first.
 export fn msv_test_process_init() void {
-    // MLX v0.33 routes a large affine qmm to an int8 MMA path; the kernel contract's `replaced` baselines
-    // are byte-equal to the fp NAX qmm, so pin MLX to the fp path for the whole test process.
-    env.set(.MLX_ENABLE_INT8_QMM, "0");
-    @import("mlx/state.zig").applyMlxCacheLimit();
+    @import("test_process.zig").init();
+    // Every `Shared` cell, which the kit-built dylibs the tests load bind to.
+    @import("shared_all.zig").keep();
 }
 
 test {
+    _ = @import("test_process.zig");
     _ = @import("sdk/blocks/hc/hc_cuda_test.zig");
     _ = @import("plugins/stable_audio3/plugin.zig");
     _ = @import("host/media_jobs/plugin/served.zig");
@@ -36,11 +36,13 @@ test {
     _ = @import("sdk/blocks/attention/kv_quant_attn_test.zig");
     _ = @import("sdk/blocks/attention/sdpa_test.zig");
     _ = @import("sdk/blocks/gdn/decode_fused_test.zig");
+    _ = @import("sdk/blocks/ssm/mamba2_decode.zig");
     _ = @import("sdk/blocks/hc/hc_decode2_test.zig");
     _ = @import("sdk/blocks/linear/qmatmul_test.zig");
     _ = @import("sdk/blocks/linear/qmv_rows_test.zig");
     _ = @import("sdk/blocks/linear/verify_projection_test.zig");
     _ = @import("sdk/blocks/linear/verify_qmm_test.zig");
+    _ = @import("sdk/blocks/mlp/activations.zig");
     _ = @import("sdk/blocks/mlp/fused_activations_test.zig");
     _ = @import("sdk/blocks/moe/decode_test.zig");
     _ = @import("sdk/blocks/moe/verify_kernels_test.zig");
@@ -82,6 +84,7 @@ test {
     _ = @import("plugins/deepseek_v4/served_test.zig");
     _ = @import("plugins/deepseek_v41/proof_test.zig");
     _ = @import("plugins/deepseek_v41/draft_test.zig");
+    _ = @import("plugins/deepseek_v41/peer_fetch_test.zig");
     _ = @import("plugins/muse_glimmer/proof_test.zig");
     _ = @import("plugins/qwen3_asr/proof_test.zig");
     _ = @import("plugins/qwen3_5/proof_test.zig");
@@ -101,6 +104,7 @@ test {
     _ = @import("host/plugin_ane.zig");
     _ = @import("sdk/util/os_mutex.zig");
     _ = @import("sdk/util/crt.zig");
+    _ = @import("sdk/util/large_page_allocator.zig");
     _ = @import("sdk/util/rtfmt.zig");
     _ = @import("env.zig");
     _ = @import("sdk/util/win_io.zig");
@@ -130,8 +134,11 @@ test {
     _ = @import("version.zig");
     _ = @import("mlx/ops.zig");
     _ = @import("mlx/kernels.zig");
+    _ = @import("mlx/pool.zig");
     _ = @import("sdk/bases/bases.zig");
     _ = @import("engines/mlx/plugin/proof.zig");
+    _ = @import("plugins/qwen3_5/load_join_test.zig");
+    _ = @import("plugins/glm5_next/load_join_test.zig");
     _ = @import("engines/mlx/plugin/audit.zig");
     _ = @import("plugins/qwen3/plugin.zig");
     _ = @import("plugins/qwen3_5/plugin.zig");
@@ -161,10 +168,12 @@ test {
     _ = @import("host/engines/prompt.zig");
     _ = @import("engines/mlx/runtime/engine_load.zig");
     _ = @import("host/chat/format_corpus_test.zig");
+    _ = @import("host/chat/jinja_conformance_test.zig");
     _ = @import("host/chat/tool_traffic_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_replay_test.zig");
     _ = @import("engines/mlx/spec/mtp_lookup.zig");
     _ = @import("host/http/server.zig");
+    _ = @import("host/api/cache_rdma.zig");
     _ = @import("engines/mlx/admission/admit.zig");
     _ = @import("engines/mlx/admission/bills.zig");
     _ = @import("engines/mlx/admission/bills_test.zig");
@@ -200,6 +209,7 @@ test {
     _ = @import("sdk/blocks/moe/moe_affine4.zig");
     _ = @import("sdk/blocks/hc/hc_decode2.zig");
     _ = @import("sdk/blocks/hc/hc_cuda.zig");
+    _ = @import("sdk/blocks/hc/hc_prefill.zig");
     _ = @import("sdk/blocks/moe/moe_cuda.zig");
     _ = @import("sdk/blocks/moe/moe_prefill_cuda.zig");
     _ = @import("sdk/blocks/attention/sparse_block/block_test.zig");
@@ -269,6 +279,7 @@ test {
     _ = @import("plugins/bailing_hybrid/bill_test.zig");
     _ = @import("engines/mlx/plugin/deepseek_test.zig");
     _ = @import("plugins/deepseek_v41/engram.zig");
+    _ = @import("plugins/deepseek_v41/numerics.zig");
     _ = @import("sdk/weights/nocache_reader.zig");
     _ = @import("plugins/deepseek_v41/deepseek_v41.zig");
     _ = @import("plugins/qwen4_exp/qwen4_exp.zig");
@@ -283,13 +294,21 @@ test {
     _ = @import("sdk/tokenizer/tokenizer.zig");
     _ = @import("engines/mlx/cache/prefix_cache.zig");
     _ = @import("engines/mlx/cache/restore_dump.zig");
+    _ = @import("engines/mlx/cache/peer_wire.zig");
+    _ = @import("engines/mlx/cache/peer_transfer.zig");
+    _ = @import("engines/mlx/cache/peer_kv.zig");
+    _ = @import("engines/mlx/cache/pack_identity.zig");
     _ = @import("host/metrics/metrics.zig");
     _ = @import("sdk/util/system.zig");
     _ = @import("engines/mlx/runtime/sleep_inhibit.zig");
     _ = @import("engines/mlx/cache/ssd/disk_tier.zig");
     _ = @import("engines/mlx/cache/ssd/writer.zig");
+    _ = @import("engines/mlx/cache/ssd/session_index.zig");
+    _ = @import("engines/mlx/cache/boundary.zig");
     _ = @import("host/registry/discovery.zig");
     _ = @import("host/registry/stub_cache.zig");
+    _ = @import("host/registry/served_context.zig");
+    _ = @import("host/registry/served_stub.zig");
     _ = @import("host/registry/pack_dir.zig");
     _ = @import("sdk/quant/gguf/engine_pick.zig");
     _ = @import("host/registry/registry.zig");
@@ -304,6 +323,7 @@ test {
     }
     _ = @import("sdk/media/wav.zig");
     _ = @import("sdk/media/bill.zig");
+    _ = @import("sdk/media/pool.zig");
     _ = @import("sdk/media/video_out.zig");
     _ = @import("sdk/media/image_pixels.zig");
     _ = @import("sdk/media/config_fields.zig");
@@ -327,6 +347,7 @@ test {
     _ = @import("plugins/qwen_image/edit.zig");
     _ = @import("plugins/moss_image/moss_image.zig");
     _ = @import("sdk/weights/lora.zig");
+    _ = @import("sdk/weights/load.zig");
     _ = @import("sdk/ane/offload.zig");
     _ = @import("engines/ane/dflash.zig");
     _ = @import("engines/ane/lm.zig");

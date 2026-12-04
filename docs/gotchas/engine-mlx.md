@@ -110,6 +110,15 @@ write it, and a commit cancels the unwritten export of what it extends or replac
 crash loses the cached state of a conversation that never paused: it prefills once. Guard: `a module tip is written
 once it has gone quiet`, `a turn's commit drops the unwritten export of the state it supersedes`.
 
+### The #1124 quiet period covered module records only; native KV + SSM records still wrote every turn (#1439)
+Defect: ~720 GB a day of SSD writes on Qwen3.8 Flash Next, after the #1124 fix. Cause: the quiet gate read
+`e.module != null`, and a native record was written twice per turn anyway: by the finish path (`flushPendingDisk`)
+and by the idle loop; each turn re-renders the previous answer, so every turn kept its own record. Fix:
+`native_quiet_ms` (the server sets 60 s): the finish path leaves native records to the idle loop, which writes one
+only once its conversation has been quiet that long and never one a newer record covers to within a chunk
+(`supersededNative`); an eviction writes a fresh one on its way out of RAM; a shutdown writes the rest. Guard: `a
+native record is written once its conversation goes quiet or leaves RAM`.
+
 ### A warm turn that could not share its prefix was refused (PR #518)
 Defect: a 46k-of-47.7k-warm agent turn on a 64 GB Mac got `PrefillDoesNotFit`. Cause: off SSD-first a restore shares
 buffers and the first append copies the whole prefix; the bill was honest. Fix: a full-entry hit that cannot share
@@ -340,6 +349,13 @@ Defect: two-chunk plans paid a mid-pipeline sync the cost surface could not see,
 extension horizon forever. Fix: an extension dry-spell gate fed by realized extensions; one extension position stays
 reachable while the base pays. Refit costs only on saturated sweeps whose realized `m_avg` equals the depth; thermal
 soak lies (same-session ratios only).
+
+### A DSpark tape left the recording when the GPU was busy
+Defect: the V4.1 DSpark tape test failed once in the deepseek_v41 filter (round 2 `[5, 0, 5, 15]` for `[5, 0, 7, 14]`).
+Cause: the drafting backoff learns from each round's wall time; a round slowed by the parallel test steps owed a plain
+round. Pinning the learned plain cost did not help: the clock fed it. Fix: tape tests decode on `clock.Frozen`
+(`sdk/testing/clock.zig`), and spec decisions time rounds on the generator's `timer.io` only. Guard: the slow-machine
+DSpark test; lint pins on `spec/`.
 
 ## Allocator, dtypes, kernel arguments
 
@@ -1027,7 +1043,11 @@ padded 59k rows per tick. Fix: `KVCache.kvLenForBatching` reads the first attent
 ### PLE prefill measures table reads, never infers residency
 Defect: a cold 29.8 GiB n-gram table gave 1.6-3.0 s TTFT after startup though the KV was short; one slow sample later
 put a warm table on the slower pool (#821). Fix: `NgramTable.calibrateArm` measures both read arms on the inference
-thread before and after warming, median of 5 trials; explicit overrides win.
+thread before and after warming, median of 5 trials; explicit overrides win. A warm verdict could still hold a boot on
+the slower pool (#1392): the serial arm sampled the table's first half and the pool its second, which the page cache
+can hold unequally. Fix: the arms sample alternate stripes of the whole table, and a POOLED warm verdict is re-measured
+on fresh rows (6 times at most) until one reads SERIAL. Guard: `ngram prefill calibration: both arms sample the whole
+table ...`, `... a POOLED warm verdict is re-measured ...`.
 
 ### A contaminated round-cost cell that no trial could re-measure
 Defect: the 27B pack benched 51 tok/s on a day it did 66: a persisted w2 cell read 3x w1, so the plan never left width
@@ -1728,6 +1748,17 @@ checkpoint), the entry holds it while its own rings cannot restore there (`Entry
 binds it (`restoreRingTail`). Guards: `HotPrefixCache: a prompt that leaves a long answer early restores the rings' rows
 kept at its prompt end`, `... a plain-attention ring restores at the prompt's end after a long answer moved it`.
 
+### The advertised context was not the context the load served (13 one-path fixes)
+Defect: a DeepSeek-V4.1 EXL3 streamed pack advertised 1,048,576 while its bank was billed for 262,144; a 300K prompt
+prefilled 32 chunks, then failed with a 500 that named neither number. Other rows: a llama.cpp stub at the trained
+length the load never opened, an outside engine under `--ctx-size`, a reload re-pinned from the memory of that moment.
+Cause: ten places picked a context from their own inputs; the host advertised its pick before the runtime made its own,
+and a plugin bank had no way to report back (#1131 deleted the one that existed). Fix: one owner
+(`host/registry/served_context.zig`) decides one record per entry from static inputs, asks engines (`context_for`) and
+plugins (`LoadCtx.reportGrant`), confirms before ready; every reader reads it. A plugin built before the grant still
+loads: it serves the context it was asked for, and the host warns that it should report. Rule: no code but the owner computes,
+clamps or writes a context. Guards: the `decide`/`confirm`/`begin` tests, `dsv41 bank: the host's ask reaches the bank`.
+
 ### A music model loaded beside DeepSeek-V4.1 made every agent turn re-read 277k tokens
 Defect: after an agent generated one ACE-Step clip, each DeepSeek-V4.1 turn prefilled its whole ~277k-token context
 cold (1:14 a turn, from ~1 s). Cause: the load re-clamped the hot cache against free memory (`budget revised 2048 -> 0
@@ -1736,3 +1767,46 @@ media model held the room until something unloaded it. Fix: a prefill whose cach
 first unloads the least recently used idle media model, one per cut, then re-clamps grow-only (`reclaimSqueezedCache`,
 `squeezed_from`); a media job that grew active memory re-checks the budgets, since the weights land at the first job.
 Guard: `a squeezed hot cache takes its room back from an idle media model, never a held one or a chat model`.
+
+### Concurrent greedy requests answered differently from a solo run
+Defect: two identical temperature=0 requests gave different answers from each other and from one request alone.
+Cause: concurrent requests batch-decode, and a batched group is not row-exact across batch widths — the batched
+attention arm reduces in a different order than the solo arm (~1e-4), so a near-tie argmax flips; a slot that joins
+mid-generation also sits at a different decode position than a solo run ever visits. Fix: `--no-batched-decode` holds
+every slot single-flight, one request decoding at a time per model on the serial path. Rule: `--max-concurrent` sizes
+the queue and boundary admission, never the decode path; determinism is the flag's job. Guards: the `slotSingleFlight`
+test + the `--no-batched-decode` arm of `tests/test_batched_equivalence.sh`.
+
+### One request held for memory stalled every request admitted beside it (#1399)
+Defect: with many live agent requests, a small request waited minutes behind a large one while memory sat free and
+nothing prefilled. Cause: an admitted batch prefills smallest uncached tail first, but the live-memory hold bills the
+cold prompt; a warm long conversation (tiny tail, large bill) led the batch, was held, and the prefill loop put it and
+every slot behind it back in `pending` unevaluated, every tick, until a live request ended. Fix: a held slot alone goes
+back to `pending` (ahead of what was queued, in batch order, its index clamped since a held slot can leave mid-batch)
+and the loop tries the rest (`prefillBatch`). Skipping it unbounded starves it under steady traffic (newcomers keep the
+live set busy), so after `HELD_DRAIN_AFTER_NS` (10 s) held, the rest go back with it and the live set drains.
+Guards: the three `prefillBatch` tests in `step.zig`, `tests/test_admission_held_batch.sh`.
+
+### A drafter's rejected rows stayed in the engine's cache
+Defect: a plugin drafter that verifies on the engine's cache (Hy4's DFly2) failed its second round
+(`Hy4fDflyHistoryLength`); plain ticks after a round read the rejected drafts as context, and a reply that ended there
+stored a shifted prefix entry. Cause: two rules for one fact. The drafter appended every verified row and expected the
+host to drop the rejected ones; the host had moved to "the plugin commits through the caches" (Inkling 2 appends only
+the kept rows) and only copied the round's position into `cache.step` and `moe_seq_offset`. `CacheOps` has no truncate,
+and nothing told the plugin which rule held. Fix: one owner, `settleNativeRound`, ends every greedy and sampled round:
+the position must be the start plus the tokens committed, no layer may hold fewer rows, the rows past it are dropped,
+and both counters follow. Group rounds (`step_group`, `verify_group` and `finish_group`) settle each slot through the
+same step. The rule is on `NativeDrafter`; `Forward.settles_round` says the host keeps it. Guards: `plugin native
+drafter: a drafter on the engine's cache verifies several rows and the rejected ones leave the cache`, `... the cache a
+drafted request leaves restores to the plain stream`, `... a sampled round's finish leaves the committed rows only`,
+`... a round that appends less than it commits fails`, `... a fused group round leaves each slot's layers and counters
+at its round's position`, `... a split group round leaves each slot's layers and counters at its round's position`,
+`plugin driver: a native round that reports a position other than its start plus its tokens fails`.
+
+### A one-launch kernel that spins on another threadgroup hung an M1
+Defect: the Qwen4 hc read fused its norm/down and up/mix launches into one grid; up/mix threadgroups spun on a device
+counter until every down partial landed. Roles came from an arrival ticket, so every producer had started before any
+waiter spun, and it passed on an M5 Ultra (bit-equal, two concurrent launches covered). On a 7-core M1 its multi-row
+test never returned: the process sat in `Event::wait` at 0% CPU. Cause: the forward-progress argument assumes running
+threadgroups always finish and device writes become visible to spinning reads; Metal guarantees neither. It was also
+flat on the Ultra. Fix: dropped; the two launches stay. Rule in `src/engines/mlx/AGENTS.md`.

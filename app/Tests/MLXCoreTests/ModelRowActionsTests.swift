@@ -40,6 +40,19 @@ final class ModelRowActionsTests: XCTestCase {
     }
 
     /// Our own tree: trash from the start, no lock to click.
+    /// An unfinished download we own can be resumed from its row; a folder another tool owns, a complete
+    /// model, a folder with no weights at all, or one still downloading cannot.
+    func testOnlyAnUnfinishedDownloadWeOwnOffersResume() {
+        XCTAssertTrue(ModelRowActions.showsResume(model(source: .mlxServe, defect: .interruptedDownload)))
+        XCTAssertTrue(ModelRowActions.showsResume(model(source: .custom, defect: .missingShards)))
+        XCTAssertFalse(ModelRowActions.showsResume(model(source: .mlxServe)))
+        XCTAssertFalse(ModelRowActions.showsResume(model(source: .mlxServe, defect: .missingWeights)))
+        XCTAssertFalse(ModelRowActions.showsResume(model(source: .lmStudio, defect: .interruptedDownload)))
+        var live = model(source: .mlxServe, defect: .interruptedDownload)
+        live.isDownloading = true
+        XCTAssertFalse(ModelRowActions.showsResume(live))
+    }
+
     func testAnOwnedModelNeedsNoUnlock() {
         let m = model(source: .mlxServe)
         XCTAssertTrue(ModelRowActions.showsTrash(m, unlocked: false))
@@ -124,27 +137,28 @@ final class ModelRowActionsTests: XCTestCase {
                        "the mystery badge is back")
     }
 
-    /// Recommended, Discover and Media rows list models that are not on this
-    /// Mac yet. They get the menu items that need no local files, and none of
-    /// the ones that do.
-    func testRowsForModelsNotOnThisMacGetTheirOwnContextMenu() throws {
-        let src = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent("Sources/MLXServe/Views/ModelBrowserView.swift")
-        let text = try String(contentsOf: src, encoding: .utf8)
-        for call in [".remoteModelContextMenu(repoId: pick.repoId,",
-                     ".remoteModelContextMenu(repoId: bundle.primaryRepo,",
-                     ".remoteModelContextMenu(repoId: model.id,"] {
-            XCTAssertTrue(text.contains(call), "a row lost its menu: \(call)")
-        }
-        let start = try XCTUnwrap(text.range(of: "private struct RemoteModelContextMenu"))
-        let end = try XCTUnwrap(text.range(of: "private extension View", range: start.upperBound..<text.endIndex))
-        let menu = String(text[start.lowerBound..<end.lowerBound])
-        for item in ["Model Details\\u{2026}", "Open on Hugging Face", "Copy Model ID"] {
-            XCTAssertTrue(menu.contains(item), "the menu lost \(item)")
-        }
-        for item in ["Show in Finder", "Copy Path", "Cancel Download", "Delete"] {
-            XCTAssertFalse(menu.contains("Text(\"\(item)"), "\(item) needs files this row does not have")
-        }
+    /// Recommended, Discover and Media rows offer the three remote-safe actions
+    /// when a Hugging Face page URL can be formed, in menu order.
+    func testRemoteActionsOfferDetailsHuggingFaceAndCopyId() {
+        let card = ModelCardRequest(repoId: "mlx-community/Qwen3-4B-4bit", title: "Qwen3 4B")
+        let actions = ModelRowActions.remoteActions(for: card)
+        let expectedURL = ModelCard.pageURL(repoId: card.repoId)
+        XCTAssertNotNil(expectedURL)
+        XCTAssertEqual(actions, [
+            .modelDetails(card),
+            .openOnHuggingFace(expectedURL!),
+            .copyModelId("mlx-community/Qwen3-4B-4bit")
+        ])
+    }
+
+    /// When no Hugging Face URL can be formed, Open on Hugging Face is omitted
+    /// while Model Details and Copy Model ID remain.
+    func testRemoteActionsOmitHuggingFaceWhenPageURLIsNil() {
+        let card = ModelCardRequest(repoId: "mlx-community/Qwen3-4B-4bit", title: "Qwen3 4B")
+        let actions = ModelRowActions.remoteActions(for: card, pageURL: { _ in nil })
+        XCTAssertEqual(actions, [
+            .modelDetails(card),
+            .copyModelId("mlx-community/Qwen3-4B-4bit")
+        ])
     }
 }

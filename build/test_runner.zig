@@ -257,6 +257,7 @@ fn mainServer(init: std.process.Init.Minimal) !void {
                 } else |err| switch (err) {
                     error.SkipZigTest => .skip,
                     else => s: {
+                        std.debug.print("error.{t}\n", .{err});
                         if (@errorReturnTrace()) |trace| {
                             std.debug.dumpErrorReturnTrace(trace);
                         }
@@ -518,7 +519,7 @@ pub fn mainSimple() anyerror!void {
         passed += 1;
     }
     if (enable_print) {
-        var unbuffered_stdout_writer = stdout.writer(runner_threaded_io, &.{});
+        var unbuffered_stdout_writer = stdout.writerStreaming(runner_threaded_io, &.{});
         unbuffered_stdout_writer.interface.print(
             "{} passed, {} skipped, {} failed\n",
             .{ passed, skipped, failed },

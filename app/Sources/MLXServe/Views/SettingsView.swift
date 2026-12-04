@@ -437,7 +437,7 @@ private struct ResetDefaultsFooter: View {
                     Button(role: .destructive) {
                         showConfirm = true
                     } label: {
-                        Label(L10n.text(label), systemImage: "arrow.uturn.backward.circle").font(.app(.body))
+                        Label(label, systemImage: "arrow.uturn.backward.circle").font(.app(.body))
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
@@ -459,14 +459,14 @@ private struct ResetDefaultsFooter: View {
                             }
                             appState.serverOptions = SettingsReset.apply(selection, to: appState.serverOptions)
                             resetError = nil
-                        } catch { resetError = "Could not reset generation defaults: \(error.localizedDescription)" }
+                        } catch { resetError = L10n.format("Could not reset generation defaults: %@", error.localizedDescription) }
                     } label: { Text("Reset")
                         .font(.app(.body)) }
                     .keyboardShortcut(.defaultAction)
                     Button(role: .cancel) { } label: { Text("Cancel")
                         .font(.app(.body)) }
                 } message: {
-                    Text(L10n.text(helpText))
+                    Text(helpText)
                 }
             }
         }
@@ -2443,12 +2443,12 @@ private struct SpecDecodeSectionContent: View {
             .font(.app(.caption2))
             .foregroundStyle(.secondary)
         if let m = meta["enablePLD"] {
-            let suffix = drafterActive
-                ? " Locked off while Drafter is on (Drafter takes priority)."
-                : ""
+            let explainer = drafterActive
+                ? "\(L10n.text(m.explainer)) \(L10n.text("Locked off while Drafter is on (Drafter takes priority)."))"
+                : m.explainer
             SettingsRow(
                 title: m.title,
-                explainer: m.explainer + suffix,
+                explainer: explainer,
                 isDirty: dirty.dirty(\.enablePLD)
             ) {
                 Toggle("", isOn: opts.enablePLD)
@@ -2728,7 +2728,7 @@ private struct MemorySectionContent: View {
                     Text("Auto (\(auto.formatted(.number.precision(.fractionLength(0...1)))) GB)")
                         .font(.app(.body)).tag(Int?.none)
                     ForEach([0, 2, 3, 4, 6, 8], id: \.self) { gib in
-                        Text(gib == 0 ? "Off" : "\(gib) GB").font(.app(.body)).tag(Int?.some(gib))
+                        Text(gib == 0 ? L10n.text("Off") : "\(gib) GB").font(.app(.body)).tag(Int?.some(gib))
                     }
                 }
                 .labelsHidden()
@@ -2912,6 +2912,19 @@ private struct CommonPerformanceSectionContent: View {
                     Text("\(appState.serverOptions.tokenizeCacheEntries)")
                         .font(.app(.body).monospacedDigit())
                 }
+            }
+        }
+        if let m = meta["prefillChunk"] {
+            SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.prefillChunk)) {
+                Picker("", selection: opts.prefillChunk) {
+                    Text(L10n.text("Automatic")).font(.app(.body)).tag(0)
+                    ForEach([1024, 2048, 4096, 8192, 16384, 32768], id: \.self) { n in
+                        Text(verbatim: "\(n)").font(.app(.body)).tag(n)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .frame(minWidth: 140).font(.app(.body))
             }
         }
     }
@@ -3900,8 +3913,9 @@ private struct UpdatesSectionContent: View {
         // print-and-exit path that never binds a port or loads a model, so
         // Settings shows them even when the server is stopped.
         ForEach(engineRows) { row in
+            let label = Self.engineLabel(row.name)
             SettingsRow(
-                title: L10n.format("%@ — %@", Self.engineLabel(row.name), row.version),
+                title: L10n.format("%@ — %@", L10n.text(label), row.version),
                 explainer: Self.engineExplainer(row.name)
             ) {
                 EmptyView()
@@ -3959,13 +3973,13 @@ private struct UpdatesSectionContent: View {
         case .upToDate:
             return "You're on the latest release."
         case .failed(let message):
-            return "Update failed: \(message)"
+            return L10n.format("Update failed: %@", message)
         case .installing:
             return "Installing — the app will relaunch."
         case .downloading:
             return "Downloading the update…"
         default:
-            return "Releases are published at github.com/\(UpdateChecker.repo)/releases."
+            return L10n.format("Releases are published at github.com/%@/releases.", UpdateChecker.repo)
         }
     }
 }

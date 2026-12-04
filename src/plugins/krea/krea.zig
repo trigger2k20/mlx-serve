@@ -1186,7 +1186,8 @@ pub fn loadDit(io: std.Io, allocator: std.mem.Allocator, s: S, model_dir: []cons
             .attn = try Attention.load(&w, allocator, attnk, feat, cfg.heads, cfg.kvheads, hd, s),
             .mlp = try SwiGLU.load(&w, allocator, mlpk, feat, mlpdim, s),
         };
-        if (!ane.aneState().media_offload.image) { // the ANE seam reads the packed weights
+        // The ANE seam reads the packed weights, and takes only a quantized DiT: a bf16 one converts as without it.
+        if (!ane.aneState().media_offload.image or !b.mlp.gate.quantized) {
             inline for (.{ &b.attn.wq, &b.attn.wk, &b.attn.wv, &b.attn.gate, &b.attn.wo, &b.mlp.gate, &b.mlp.up }) |l| try l.toW8a8(s);
             try b.mlp.down.toW8a8(s);
             try b.attn.fuseW8a8(s);
@@ -2281,8 +2282,8 @@ test "RGBA tensor PNG roundtrip preserves transparent and half-transparent pixel
     var width: c_int = 0;
     var height: c_int = 0;
     var channels: c_int = 0;
-    const decoded = stb.stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &width, &height, &channels, 4);
-    try testing.expect(decoded != null);
+    const decoded = stb.stbi_load_from_memory(bytes.ptr, @intCast(bytes.len), &width, &height, &channels, 4) orelse
+        return error.TestUnexpectedResult;
     defer stb.stbi_image_free(decoded);
     try testing.expectEqual(@as(c_int, 4), channels);
     try testing.expectEqual(@as(c_int, 3), width);
