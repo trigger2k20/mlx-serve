@@ -523,8 +523,8 @@ struct ChatView: View {
                     set: { appState.selectModelSection($0) }))
             } else if appState.chatWorkspace.isSettings {
                 SettingsView()
-            } else if appState.chatWorkspace.isMonitoring {
-                MonitoringPane()
+            } else if let console = appState.chatWorkspace.console {
+                ConsolePane(view: console)
             } else if case .terminal(let id) = appState.chatWorkspace {
                 TerminalPane(sessionId: id)
             } else if case .create(let experiment) = appState.chatWorkspace {
@@ -1286,9 +1286,11 @@ struct ChatSidebar: View {
                            selected: appState.chatWorkspace.isTasks) {
                 appState.chatWorkspace.isTasks ? appState.showConversation() : appState.showTasks()
             }
-            destinationRow("Monitoring", icon: "chart.xyaxis.line",
-                           selected: appState.chatWorkspace.isMonitoring) {
-                appState.chatWorkspace.isMonitoring ? appState.showConversation() : appState.showMonitoring()
+            ForEach(ConsoleView.allCases, id: \.self) { view in
+                destinationRow(view.title, icon: view.icon,
+                               selected: appState.chatWorkspace.console == view) {
+                    appState.chatWorkspace.console == view ? appState.showConversation() : appState.showConsole(view)
+                }
             }
             // No "Chats" heading here: the list carries its own section
             // headers ("Agents", "Sessions"), and one of them appears only
