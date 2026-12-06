@@ -26,7 +26,7 @@ fn rowZero(a: std.mem.Allocator, trunk: *trunk_mod.Trunk, ids: []const u32, bidi
 }
 
 // Bar: a changed last token leaves row 0 bit-equal causally and moves it bidirectionally, at the fused-SDPA row
-// count and below it.
+// count and below it; a continuation is refused.
 test "qwen3_5 bidirectional: a late token reaches row 0 only when the prompt is read both ways" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
     const a = testing.allocator;
@@ -64,4 +64,15 @@ test "qwen3_5 bidirectional: a late token reaches row 0 only when the prompt is 
         defer a.free(both_b);
         try testing.expect(!std.mem.eql(f32, both_a, both_b));
     }
+
+    // A continuation past position 0 cannot be read both ways: refused (`BidirectionalNeedsWholePrompt`), not run causally.
+    var cache = try trunk_mod.Cache.init(a, trunk.parsed.shell.num_hidden_layers);
+    defer cache.deinit();
+    const ids = [_]u32{ 40, 47, 54 };
+    const shape = [_]c_int{ 1, 3 };
+    const arr = mlx.mlx_array_new_data(&ids, &shape, 2, .uint32);
+    defer _ = mlx.mlx_array_free(arr);
+    const h = try trunk.forward(&cache, arr, .{});
+    _ = mlx.mlx_array_free(h);
+    try testing.expectError(error.TrunkForwardFailed, trunk.forward(&cache, arr, .{ .bidirectional = true }));
 }

@@ -505,7 +505,9 @@ test "kit trunk probe: a kit-built plugin runs the built-in qwen3_5 trunk the ho
     const st = loader.process.get();
     const saved = st.builtins;
     defer st.builtins = saved;
-    st.builtins = &@import("../../plugins/registry.zig").entries;
+    // The real qwen3_5 table: the core test binary's registry holds config-only stubs.
+    const qwen3_5 = @import("../../plugins/qwen3_5/plugin.zig");
+    st.builtins = &.{.{ .plugin = qwen3_5.plugin, .model = &qwen3_5.table }};
 
     var b: host_impl.Builtin = undefined;
     b.init(.{ .allocator = testing.allocator });

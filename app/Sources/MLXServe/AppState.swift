@@ -459,7 +459,7 @@ class AppState: ObservableObject {
         pendingChatOpenTick += 1
     }
 
-    /// The checkpoint dir the Laya Decisions window shows.
+    /// The checkpoint dir the Decisions window shows.
     @Published var decisionsModelPath: String?
 
     /// Show a sandbox terminal — the one way in, same shape as `showTasks()`.
@@ -663,7 +663,9 @@ class AppState: ObservableObject {
             .sink { [weak self] rows in
                 guard let self else { return }
                 let marked = LocalModel.withServedModalities(self.scannedModels, rows: rows)
-                if marked != self.localModels { self.localModels = marked }
+                guard marked != self.localModels else { return }
+                self.localModels = marked
+                self.repairModelSelection()
             }
             .store(in: &cancellables)
         // Same forwarding for the agent store: the chat chip and the tray picker
@@ -873,16 +875,20 @@ class AppState: ObservableObject {
     private func adoptDiscoveredModels(_ models: [LocalModel]) {
         scannedModels = models
         localModels = LocalModel.withServedModalities(models, rows: server.allModels)
-        // Auto-select a base model if none selected or the current selection is
-        // invalid. Drafters and media / non-chat models never get auto-picked —
-        // they aren't loadable as the primary chat model (must match the tray
-        // picker's filter, or the selection points at a hidden row).
+        repairModelSelection()
+        migrateGlobalDrafter()
+        Task { await downloads.checkPackUpdates(models: models) }
+    }
+
+    /// Auto-select a base model if none selected or the current selection is
+    /// invalid. Drafters and media / non-chat models never get auto-picked —
+    /// they aren't loadable as the primary chat model (must match the tray
+    /// picker's filter, or the selection points at a hidden row).
+    private func repairModelSelection() {
         let baseModels = localModels.filter { $0.isChatPickable }
         let repaired = reconciledModelSelection(current: selectedModelPath,
                                                 pickablePaths: baseModels.map(\.path))
         if repaired != selectedModelPath { selectedModelPath = repaired }
-        migrateGlobalDrafter()
-        Task { await downloads.checkPackUpdates(models: models) }
     }
 
     // MARK: - Drafter migration
