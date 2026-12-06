@@ -372,6 +372,8 @@ pub fn modelClaimant(model_type: []const u8, config_json: []const u8, dir: *cons
     return builtinClaimant(process.get().builtins, model_type, config_json, dir);
 }
 
+/// Unlike the engine's claimant, a media table's claim does not count: a decision pack's media plugin claims the pack
+/// whose trunk it asks for.
 fn builtinClaimant(builtins: []const sdk_plugin.Entry, model_type: []const u8, config_json: []const u8, dir: *const common.PackDir) ?*const model_abi.ModelTable {
     var ranks: [256]common.Claim = undefined;
     if (builtins.len > ranks.len) return null;
