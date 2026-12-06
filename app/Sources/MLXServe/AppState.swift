@@ -454,8 +454,8 @@ class AppState: ObservableObject {
         pendingChatOpenTick += 1
     }
 
-    func showMonitoring() {
-        chatWorkspace = .monitoring
+    func showConsole(_ view: ConsoleView) {
+        chatWorkspace = .console(view)
         pendingChatOpenTick += 1
     }
 
