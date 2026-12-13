@@ -533,7 +533,7 @@ pub const Table = struct {
         const order = try gpa.alloc(u64, n);
         defer gpa.free(order);
         for (order, ids, 0..) |*o, id, i| o.* = (@as(u64, id) << 32) | i;
-        std.mem.sort(u64, order, {}, std.sort.asc(u64));
+        radixSortAsc(u64, 32, gpa, order);
         const uniq = try gpa.alloc(u32, n);
         defer gpa.free(uniq);
         const slot = try gpa.alloc(u32, n);
@@ -598,7 +598,7 @@ pub const Table = struct {
                         continue;
                     }
                     if (row >= tb.rows or
-                        !edir.readRow(tb.fd, r.w[i * tb.wlen ..][0..tb.wlen], tb.w_off + row * tb.w_stride) or
+                        !edir.readRow(tb.wfd(), r.w[i * tb.wlen ..][0..tb.wlen], tb.w_off + row * tb.w_stride) or
                         !sb.read(tb.fd, r.s[i * tb.slen ..][0..tb.slen], tb.s_off + row * tb.s_stride) or
                         (tb.mode == .affine and !bb.read(tb.fd, r.b[i * tb.slen ..][0..tb.slen], tb.b_off + row * tb.s_stride)))
                     {
@@ -635,10 +635,10 @@ pub const Table = struct {
             return .{ .w = w, .s = sc, .b = bi };
         }
         // A DSpark verify's 6 x 24 rows wait at the first Engram layer: 16 rows per thread, this one included.
-        // A direct read waits on the drive, not on a page fault: twice the threads.
+        // A direct read takes the drive's thread count (`PAR_THREADS_DIRECT`), a page-cache one `PAR_THREADS`.
         const parts = std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, @as(usize, if (self.direct) PAR_THREADS_DIRECT else PAR_THREADS));
         if (parts > 1) {
-            var threads: [PAR_THREADS_DIRECT]?std.Thread = @splat(null);
+            var threads: [@max(PAR_THREADS, PAR_THREADS_DIRECT)]?std.Thread = @splat(null);
             for (threads[1..parts], 1..) |*t, k| t.* = std.Thread.spawn(.{}, Job.runVoid, .{ &job, k, parts }) catch null;
             var failed = !job.run(0, parts);
             for (threads[1..parts], 1..) |t, k| {
@@ -779,7 +779,6 @@ pub const Table = struct {
         /// Every `stride`-th row from `first`, read past the page cache: preads run in parallel where faults on one
         /// mapping would serialize.
         fn run(self: *Job, first: usize, stride: usize) bool {
-
             const t = self.t;
             const rec = t.records();
             var i = first;
@@ -898,7 +897,7 @@ pub const Prefetch = struct {
     fn readGrid(self: *Prefetch, g: *Grid, layer: usize) bool {
         const n_spans = g.items.len / self.tables.len;
         if (self.stop.load(.acquire)) return false;
-        if (g.len >= grid_rows and self.tables[layer].direct) {
+        if (readsWhole(g.len, self.tables[layer])) {
             self.readGridTable(g, self.tables[layer], layer, n_spans);
             return true;
         }
@@ -909,6 +908,13 @@ pub const Prefetch = struct {
             item.state.store(if (item.raw != null) done else failed, .release);
         }
         return true;
+    }
+
+    /// Whether a grid of `len` tokens reads `table` whole, its distinct rows once: past the page cache (a streamed
+    /// bank's table, or a resident pack's codes while RAM is tight) a row recurring across spans would be read again
+    /// from the drive.
+    fn readsWhole(len: usize, table: *const Table) bool {
+        return len >= grid_rows and (table.direct or table.past_cache.load(.acquire));
     }
 
     /// The direct Engram reads: table `layer`'s rows of the whole grid: its ids sorted and made distinct, read once
@@ -923,7 +929,7 @@ pub const Prefetch = struct {
         for (0..g.len) |tok| @memcpy(all[tok * nc ..][0..nc], g.ids[(tok * nt + layer) * nc ..][0..nc]);
         const uniq = self.gpa.dupe(u32, all) catch return failTable(g, layer, n_spans);
         defer self.gpa.free(uniq);
-        std.mem.sort(u32, uniq, {}, std.sort.asc(u32));
+        radixSortAsc(u32, 0, self.gpa, uniq);
         var nu: usize = 0;
         for (0..uniq.len) |i| {
             if (nu == 0 or uniq[nu - 1] != uniq[i]) {
@@ -1015,6 +1021,41 @@ pub const Prefetch = struct {
 
 /// The most rows read a row a GCD work item (`Table.read`).
 const GCD_ROWS = 512;
+
+/// Below this length the 2048-bucket histogram passes cost more than `std.mem.sort`.
+const RADIX_MIN_LEN: usize = 512;
+
+/// 11-bit LSD radix sort ascending on the upper bits starting at `start_shift` (stable for lower bits).
+fn radixSortAsc(comptime T: type, comptime start_shift: u7, gpa: std.mem.Allocator, items: []T) void {
+    if (items.len < RADIX_MIN_LEN) return std.mem.sort(T, items, {}, std.sort.asc(T));
+    const buf = gpa.alloc(T, items.len) catch return std.mem.sort(T, items, {}, std.sort.asc(T));
+    defer gpa.free(buf);
+    const bits = 11;
+    const mask: T = (1 << bits) - 1;
+    var max_key: u32 = 0;
+    for (items) |v| max_key = @max(max_key, @as(u32, @truncate(v >> start_shift)));
+    if (max_key == 0) return;
+    var src: []T = items;
+    var dst: []T = buf;
+    var shift: u7 = start_shift;
+    while (shift < @bitSizeOf(T) and (max_key >> @intCast(shift - start_shift)) != 0) : (shift += bits) {
+        var count: [1 << bits]u32 = @splat(0);
+        for (src) |v| count[@intCast((v >> @intCast(shift)) & mask)] += 1;
+        var sum: u32 = 0;
+        for (&count) |*c| {
+            const k = c.*;
+            c.* = sum;
+            sum += k;
+        }
+        for (src) |v| {
+            const d: usize = @intCast((v >> @intCast(shift)) & mask);
+            dst[count[d]] = v;
+            count[d] += 1;
+        }
+        std.mem.swap([]T, &src, &dst);
+    }
+    if (src.ptr != items.ptr) @memcpy(items, src);
+}
 const qos_user_initiated: isize = 0x19;
 extern "c" fn dispatch_get_global_queue(identifier: isize, flags: usize) ?*anyopaque;
 extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
@@ -1023,14 +1064,13 @@ const PAR_ROWS_PER_THREAD = 16;
 const PAR_THREADS = 32;
 
 /// The direct Engram reads: a prompt span's read threads when the reads go past the cache.
-const PAR_THREADS_DIRECT = 64;
-/// a prompt grid's table read's threads (the stock: 64), a deeper queue for the drive (a machine
-/// parameter, not the cell's). The table's distinct rows, about 155K on a cold 16K card at about 4 KB each, one direct
-/// pread a row; the first Engram layer otherwise waits on table 0 with the GPU idle. Exact: the same rows into the same
-/// buffers; only how many threads read them.
-const GRID_THREADS = 128;
+const PAR_THREADS_DIRECT = 20;
+/// A prompt grid's table read's threads: one direct 4 KB pread a row. Past ~20 the drive gives no more reads while the
+/// kernel's contention multiplies each read's CPU. Exact: the same rows into the same buffers; only how many threads
+/// read them.
+const GRID_THREADS = 20;
 comptime {
-    if (GRID_THREADS < PAR_THREADS_DIRECT) @compileError("GRID_THREADS below the stock 64");
+    if (GRID_THREADS < PAR_THREADS_DIRECT) @compileError("GRID_THREADS below PAR_THREADS_DIRECT");
 }
 /// The direct Engram reads: a grid of at least this many tokens (a prompt's) reads each table whole.
 const grid_rows = 1024;
@@ -1487,6 +1527,39 @@ test "dsv41 engram: a prompt grid read whole past the cache (a streamed bank's t
     }
 }
 
+test "dsv41 engram: a resident table read past the cache reads a prompt grid whole, and hands each span the span read's rows" {
+    if (comptime !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRawFp8Fixture(io, td.dir);
+    var buf: [512]u8 = undefined;
+    const dir = buf[0..try td.dir.realPath(io, &buf)];
+    var plain = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
+    defer plain.close();
+    var past = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
+    defer past.close();
+    past.openCodes();
+    try testing.expect(!Prefetch.readsWhole(grid_rows, &past));
+    past.pastCache(true);
+    try testing.expect(Prefetch.readsWhole(grid_rows, &past) and !Prefetch.readsWhole(grid_rows - 1, &past));
+    try testing.expect(!Prefetch.readsWhole(grid_rows, &plain));
+    const ids = try testing.allocator.alloc(u32, grid_rows * 2);
+    defer testing.allocator.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast((i * 5 + 1) % 4);
+    var pfs: [2]*Prefetch = undefined;
+    for (&pfs, [_]*const Table{ &plain, &past }) |*pf, t| pf.* = try Prefetch.start(testing.allocator, &.{t}, &.{.{ .at = 0, .len = grid_rows, .ids = ids }}, 2, 256);
+    defer for (pfs) |pf| pf.finish();
+    for (0..grid_rows / 256) |k| {
+        const a = try pfs[0].take(0, 0, k);
+        defer a.deinit(testing.allocator);
+        const b = try pfs[1].take(0, 0, k);
+        defer b.deinit(testing.allocator);
+        try testing.expectEqualSlices(u8, a.w, b.w);
+        try testing.expectEqualSlices(u8, a.s, b.s);
+    }
+}
+
 test "dsv41 engram: a pack with no token map (oMLX's) gets V4.1's own tokenizer's" {
     const io = std.Io.Threaded.global_single_threaded.io();
     var td = testing.tmpDir(.{});
@@ -1522,4 +1595,41 @@ test "dsv41 engram: an affine table bills the shard bytes it occupies, a repack 
     var r = try Table.open(testing.allocator, dir, 0, 1, 4, 64);
     defer r.close();
     try testing.expectEqual(@as(u64, 0), r.shardBytes());
+}
+
+test "dsv41 engram: 11-bit LSD radix sort matches std.mem.sort across edge cases and high bits" {
+    const gpa = testing.allocator;
+    var empty: [0]u32 = .{};
+    radixSortAsc(u32, 0, gpa, &empty);
+
+    var one = [_]u32{42};
+    radixSortAsc(u32, 0, gpa, &one);
+    try testing.expectEqual(@as(u32, 42), one[0]);
+
+    var prng = std.Random.DefaultPrng.init(0x9e3779b97f4a7c15);
+    const rng = prng.random();
+    const got = try gpa.alloc(u32, 4096);
+    defer gpa.free(got);
+    const want = try gpa.alloc(u32, 4096);
+    defer gpa.free(want);
+    for ([_]u32{ 0x7ff, 4095, 0x3f_ffff, 0xffff_ffff }) |mask| {
+        for (got, 0..) |*v, i| v.* = if (i % 7 == 0) mask else if (i % 5 == 0) 17 else rng.int(u32) & mask;
+        @memcpy(want, got);
+        radixSortAsc(u32, 0, gpa, got);
+        std.mem.sort(u32, want, {}, std.sort.asc(u32));
+        try testing.expectEqualSlices(u32, want, got);
+    }
+
+    // Cover both sides of the radix cutover (`RADIX_MIN_LEN - 1` fallback and `RADIX_MIN_LEN` radix).
+    for ([_]usize{ RADIX_MIN_LEN - 1, RADIX_MIN_LEN, 1024 }) |n| {
+        const got64 = try gpa.alloc(u64, n);
+        defer gpa.free(got64);
+        const want64 = try gpa.alloc(u64, n);
+        defer gpa.free(want64);
+        for (got64, 0..) |*v, i| v.* = (@as(u64, rng.int(u32) & 0x8000_00ff) << 32) | i;
+        @memcpy(want64, got64);
+        radixSortAsc(u64, 32, gpa, got64);
+        std.mem.sort(u64, want64, {}, std.sort.asc(u64));
+        try testing.expectEqualSlices(u64, want64, got64);
+    }
 }

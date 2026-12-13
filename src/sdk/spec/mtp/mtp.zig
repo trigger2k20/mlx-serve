@@ -47,7 +47,7 @@ const params_mod = @import("../../quant/params.zig");
 const log = @import("../../util/log.zig");
 const io_util_mod = @import("../../util/io_util.zig");
 const ane_mod = @import("../../ane/offload.zig");
-const sushi_pack = @import("../../quant/exl3/sushi_pack.zig");
+const fp8_rows = @import("../../quant/fp8_rows.zig");
 const QuantMode = @import("../../quant/params.zig").QuantMode;
 
 const KVCache = cache_mod.KVCache;
@@ -574,7 +574,7 @@ pub const MtpModel = struct {
         if (bits == 0) return;
         if (target.lm_head_s.ctx == null) return; // dense bf16 head — nothing to shrink
         if (target.rht != null) return; // a requantized copy would need the rotated input at every draft site
-        if (sushi_pack.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return; // e4m3 head: mlx dequantize cannot read it
+        if (fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return; // e4m3 head: mlx dequantize cannot read it
         // The head's TRUE params, not the trunk global — mixed checkpoints
         // (hy_v3: 8-bit head over a 2-bit trunk) diverge, and requantizing
         // with the wrong source bits reads garbage.
@@ -617,7 +617,7 @@ pub const MtpModel = struct {
     /// Build the coarse 2-bit rerank head (see the draft-rerank section
     /// below). Infallible by design: any refusal keeps the draft-head path.
     pub fn maybeBuildDraftRerank(self: anytype, target: anytype) void {
-        if (sushi_pack.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return; // e4m3 head: no affine rows to gather
+        if (fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return; // e4m3 head: no affine rows to gather
         if (self.m5NaxCostProfile(target) != .generic) return;
         const w_shape = mlx.getShape(target.lm_head_w);
         if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return;
@@ -781,7 +781,7 @@ pub fn buildRerankCoarse(s: mlx.mlx_stream, target: anytype, bits: u32) ?RerankC
     if (comptime @hasField(@TypeOf(target.*), "rht")) {
         if (target.rht != null) return null;
     }
-    if (sushi_pack.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return null; // e4m3 head: no affine rows to gather
+    if (fp8_rows.isRowScaledFp8(target.lm_head_w, target.lm_head_s)) return null; // e4m3 head: no affine rows to gather
     const w_shape = mlx.getShape(target.lm_head_w);
     if (w_shape.len != 2 or w_shape[0] < TOP32_MIN_ROWS) return null;
     // A dense bf16 head ([V, H], 16 bits) always reads more than the coarse copy.
@@ -1317,14 +1317,18 @@ fn foldNormPlusOne(arr: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
 /// Qwen original checkpoints and oMLX's OptiQ export ship delta norms; a naive
 /// copy of such a head loads but accepts ~0% (see the CLAUDE.md gotcha), so we
 /// detect and fold at load. Folded RMSNorm scales are positive by construction;
-/// delta ones are ~30-50% negative (every channel that downscales), and the
-/// threshold sits far below that — a miss can only make the runtime acceptance
-/// gate turn MTP off, never corrupt output. All norms in a head share one
-/// convention, so probing a few always-present ones decides for the whole head.
+/// delta ones carry the negatives of every downscaling channel — but the
+/// fraction is distribution-dependent: a tight gamma can sit at 0-1% while the
+/// wide pre_fc norms run ~99%, so EVERY norm the head owns is probed. A miss
+/// can only make the acceptance gate turn MTP off, never corrupt output.
 fn mtpNormsAreDeltaEncoded(w: *const Weights, p: []const u8, s: mlx.mlx_stream) bool {
     const probes = [_][]const u8{
+        "pre_fc_norm_embedding.weight",
+        "pre_fc_norm_hidden.weight",
         "layers.0.input_layernorm.weight",
+        "layers.0.post_attention_layernorm.weight",
         "layers.0.self_attn.q_norm.weight",
+        "layers.0.self_attn.k_norm.weight",
         "norm.weight",
     };
     var kb: [256]u8 = undefined;
@@ -3115,14 +3119,24 @@ const TOP32_CANDS: c_int = TOP32_TILES * TOP32_K;
 /// Minimum row count: below TILES*TG some simdgroups hold fewer than 32 real
 /// candidates and the zero-initialized empty slots become reachable.
 pub const TOP32_MIN_ROWS: c_int = TOP32_TILES * TOP32_TG;
+pub const TOP32_MAX_ROWS: c_int = TOP32_TILES * TOP32_TG * 32;
+
+const TOPK_VALS_FINAL_HEADER =
+    "#define TOP32_EMIT(row, r, mo, mi) do { out_idx[size_t(row) * TOPK + r] = int(mi); out_val[size_t(row) * TOPK + r] = msv_top32_from_ordinal(mo); } while (0)\n" ++
+    TOP32_ORDINAL_HEADER;
 
 var top32_partial_cached: ?mlx.mlx_fast_metal_kernel = null;
 var top32_final_cached: ?mlx.mlx_fast_metal_kernel = null;
+var topk_vals_final_cached: ?mlx.mlx_fast_metal_kernel = null;
 const Top32CfgKey = struct { batch: c_int, rows: c_int };
+const TopKValPartialKey = struct { batch: c_int, rows: c_int, k: c_int };
+const TopKValFinalKey = struct { batch: c_int, k: c_int };
 var top32_partial_1d_cfgs = QsaCfgCache(c_int, 1){};
 var top32_final_1d_cfg: ?mlx.mlx_fast_metal_kernel_config = null;
 var top32_partial_batched_cfgs = QsaCfgCache(Top32CfgKey, 1){};
 var top32_final_batched_cfgs = QsaCfgCache(c_int, 1){};
+var topk_val_partial_cfgs = QsaCfgCache(TopKValPartialKey, 1){};
+var topk_val_final_cfgs = QsaCfgCache(TopKValFinalKey, 1){};
 
 fn getTop32Partial() !mlx.mlx_fast_metal_kernel {
     if (top32_partial_cached) |k| return k;
@@ -3159,12 +3173,34 @@ fn getTop32Final() !mlx.mlx_fast_metal_kernel {
         in_vec,
         out_vec,
         TOP32_FINAL_SRC,
-        "",
+        TOP32_ORDINAL_HEADER,
         true,
         false,
     );
     if (kernel.ctx == null) return error.MetalKernelCompileFailed;
     top32_final_cached = kernel;
+    return kernel;
+}
+
+fn getTopKFinalVals() !mlx.mlx_fast_metal_kernel {
+    if (topk_vals_final_cached) |k| return k;
+    const input_names = [_][*:0]const u8{ "cand_ord", "cand_idx" };
+    const output_names = [_][*:0]const u8{ "out_idx", "out_val" };
+    const in_vec = mlx.mlx_vector_string_new_data(&input_names, input_names.len);
+    defer _ = mlx.mlx_vector_string_free(in_vec);
+    const out_vec = mlx.mlx_vector_string_new_data(&output_names, output_names.len);
+    defer _ = mlx.mlx_vector_string_free(out_vec);
+    const kernel = mlx.mlx_fast_metal_kernel_new(
+        "msv_mtp_topk_vals_finalize",
+        in_vec,
+        out_vec,
+        TOP32_FINAL_SRC,
+        TOPK_VALS_FINAL_HEADER,
+        true,
+        false,
+    );
+    if (kernel.ctx == null) return error.MetalKernelCompileFailed;
+    topk_vals_final_cached = kernel;
     return kernel;
 }
 
@@ -3196,6 +3232,8 @@ fn getTop32Partial1dCfg(rows: c_int) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TILES * TOP32_TG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", rows));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", TOP32_K));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SKIP_NAN", 0));
     top32_partial_1d_cfgs.put(rows, .{cfg});
     return cfg;
 }
@@ -3208,6 +3246,7 @@ fn getTop32Final1dCfg() !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 1, .uint32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", TOP32_K));
     top32_final_1d_cfg = cfg;
     return cfg;
 }
@@ -3223,6 +3262,8 @@ fn getTop32PartialBatchedCfg(batch: c_int, rows: c_int) !mlx.mlx_fast_metal_kern
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TILES * TOP32_TG, batch, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", rows));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", TOP32_K));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SKIP_NAN", 0));
     top32_partial_batched_cfgs.put(key, .{cfg});
     return cfg;
 }
@@ -3235,8 +3276,82 @@ fn getTop32FinalBatchedCfg(batch: c_int) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 2, .uint32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TG, batch, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", TOP32_K));
     top32_final_batched_cfgs.put(batch, .{cfg});
     return cfg;
+}
+
+fn getTopKValPartialCfg(batch: c_int, rows: c_int, k: c_int) !mlx.mlx_fast_metal_kernel_config {
+    const key = TopKValPartialKey{ .batch = batch, .rows = rows, .k = k };
+    if (topk_val_partial_cfgs.get(key)) |hit| return hit[0];
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const cand_shape = [_]c_int{ batch, TOP32_TILES * k };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &cand_shape, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &cand_shape, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TILES * TOP32_TG, batch, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", rows));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", k));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SKIP_NAN", 1));
+    topk_val_partial_cfgs.put(key, .{cfg});
+    return cfg;
+}
+
+fn getTopKValFinalCfg(batch: c_int, k: c_int) !mlx.mlx_fast_metal_kernel_config {
+    const key = TopKValFinalKey{ .batch = batch, .k = k };
+    if (topk_val_final_cfgs.get(key)) |hit| return hit[0];
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    const out_shape = [_]c_int{ 1, batch, k };
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 3, .int32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &out_shape, 3, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, TOP32_TG, batch, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, TOP32_TG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "KV", k));
+    topk_val_final_cfgs.put(key, .{cfg});
+    return cfg;
+}
+
+/// Wide-vocab 2-stage split-K top-k (`1 <= k <= 32`) with values, sharing the
+/// winning-lane partial/final kernels with `draftTop32`: returns `[1, batch, k]`
+/// int32 ids and f32 values descending (NaN and -Inf never selected). Null
+/// outside the 64-tile envelope (`TOP32_MIN_ROWS..TOP32_MAX_ROWS`) or off GPU.
+pub fn draftTopKWithValues(s: mlx.mlx_stream, logits: mlx.mlx_array, batch: c_int, rows: c_int, k: c_int) !?[2]mlx.mlx_array {
+    if (!mlx.streamIsGpu(s) or batch <= 0 or k < 1 or k > TOP32_K) return null;
+    if (rows < TOP32_MIN_ROWS or rows > TOP32_MAX_ROWS) return null;
+    const pk = try getTop32Partial();
+    const pcfg = try getTopKValPartialCfg(batch, rows, k);
+    var cand_ord = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cand_ord);
+    var cand_idx = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(cand_idx);
+    {
+        const inputs = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(inputs);
+        _ = mlx.mlx_vector_array_append_value(inputs, logits);
+        var outputs = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(outputs);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, pk, inputs, pcfg, s));
+        try mlx.check(mlx.mlx_vector_array_get(&cand_ord, outputs, 0));
+        try mlx.check(mlx.mlx_vector_array_get(&cand_idx, outputs, 1));
+    }
+    const fk = try getTopKFinalVals();
+    const fcfg = try getTopKValFinalCfg(batch, k);
+    const inputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(inputs);
+    _ = mlx.mlx_vector_array_append_value(inputs, cand_ord);
+    _ = mlx.mlx_vector_array_append_value(inputs, cand_idx);
+    var outputs = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(outputs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&outputs, fk, inputs, fcfg, s));
+    var out: [2]mlx.mlx_array = .{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+    errdefer for (out) |a| {
+        _ = mlx.mlx_array_free(a);
+    };
+    try mlx.check(mlx.mlx_vector_array_get(&out[0], outputs, 0));
+    try mlx.check(mlx.mlx_vector_array_get(&out[1], outputs, 1));
+    return out;
 }
 
 fn runTop32(s: mlx.mlx_stream, input_row: mlx.mlx_array, pcfg: mlx.mlx_fast_metal_kernel_config, fcfg: mlx.mlx_fast_metal_kernel_config) !mlx.mlx_array {
@@ -3880,6 +3995,54 @@ fn maxAbsDiff(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !f32 {
     return out;
 }
 
+test "mtp: delta detection probes the wide pre_fc norms a tight-gamma head hides behind" {
+    // Tight delta gammas stay under the negative bar on the layer norms; the
+    // wide pre_fc norms still expose the head (Qwen3.5-2B's raw head).
+    const allocator = testing.allocator;
+    const s = mlx.gpuStream();
+    var weights = Weights.init(allocator);
+    defer weights.deinit();
+    // A 1-D norm of `n` channels centered on `mean` with `negs` negatives.
+    const put = struct {
+        fn f(w: *Weights, comptime key: []const u8, mean: f32, negs: usize, n: usize) !void {
+            const buf = try w.allocator.alloc(f32, n);
+            defer w.allocator.free(buf);
+            for (buf, 0..) |*x, i| x.* = mean + @as(f32, if (i < negs) -0.02 else 0.001);
+            const shape = [_]c_int{@intCast(n)};
+            const arr = mlx.mlx_array_new_data(buf.ptr, &shape, 1, .float32);
+            try w.map.put(try w.allocator.dupe(u8, key), arr);
+            try mlx.check(mlx.mlx_array_eval(arr));
+        }
+    }.f;
+    // Tight delta gammas (post-fold means sit at/above the trunk family): the
+    // three keys the old probe read all stay under the negative bar.
+    try put(&weights, "mtp.layers.0.input_layernorm.weight", 0.33, 0, 64);
+    try put(&weights, "mtp.layers.0.self_attn.q_norm.weight", 0.81, 1, 64);
+    try put(&weights, "mtp.norm.weight", 2.81, 0, 64);
+    try put(&weights, "mtp.layers.0.post_attention_layernorm.weight", 0.41, 0, 64);
+    try put(&weights, "mtp.layers.0.self_attn.k_norm.weight", 0.77, 1, 64);
+    // The wide pre_fc norms carry the delta signature unmistakably.
+    try put(&weights, "mtp.pre_fc_norm_embedding.weight", -0.43, 63, 64);
+    try put(&weights, "mtp.pre_fc_norm_hidden.weight", -0.28, 62, 64);
+    try testing.expect(mtpNormsAreDeltaEncoded(&weights, "", s));
+
+    // The same layout folded (+1 on every norm) reads clean: no probe fires.
+    for ([_][]const u8{
+        "mtp.layers.0.input_layernorm.weight",
+        "mtp.layers.0.self_attn.q_norm.weight",
+        "mtp.norm.weight",
+        "mtp.layers.0.post_attention_layernorm.weight",
+        "mtp.layers.0.self_attn.k_norm.weight",
+        "mtp.pre_fc_norm_embedding.weight",
+        "mtp.pre_fc_norm_hidden.weight",
+    }) |k| {
+        const folded = try foldNormPlusOne(weights.get(k).?, s);
+        _ = mlx.mlx_array_free(weights.map.getPtr(k).?.*);
+        weights.map.getPtr(k).?.* = folded;
+    }
+    try testing.expect(!mtpNormsAreDeltaEncoded(&weights, "", s));
+}
+
 test "mtp: reference-based head-norm repair rule (oMLX norm_repair)" {
     // Gap beyond the margin (an oQ-broken head, ~1 below its backbone anchor)
     // → repair; a head at/above its anchor → no-op; idempotent after the +1.
@@ -3974,7 +4137,6 @@ test "mtp: M5 NAX cost profiles require exact sidecar and draft-head quant geome
     try testing.expectEqual(MtpCostProfile.g17_nax_oq4e_q4_gs64, m5NaxCostProfileForFingerprint(4, 64, .oqe_quantized_embedding));
     try testing.expectEqual(MtpCostProfile.generic, m5NaxCostProfileForFingerprint(4, 64, .none));
     try testing.expectEqual(MtpCostProfile.generic, m5NaxCostProfileForFingerprint(3, 32, .uniform_quantized_embedding));
-
 
     var sidecar = try mk.qlinear(IN, OUT, 8, 32, s);
     defer sidecar.deinit();

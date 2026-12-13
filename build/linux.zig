@@ -2,15 +2,12 @@
 //! Linux MLX (Vulkan backend) + mlx-c pair staged into lib/mlx by
 //! scripts/build-mlx-linux.sh. Mirrors the macOS graph minus everything
 //! Apple-specific:
-//!   - ds4 on its CUDA backend (scripts/build-ds4-linux.sh) and llama.cpp's
-//!     CUDA release (scripts/fetch-llama.sh) instead of Metal; no ANE;
+//!   - llama.cpp's CUDA release (scripts/fetch-llama.sh) instead of Metal; no ANE;
 //!   - no IOKit/Metal frameworks, no metallib fingerprint (round_cost mixes
 //!     exe bytes only when git_sha is empty, and mixMlxArtifacts no-ops
 //!     without dyld);
-//!   - system libwebp instead of Homebrew;
-//!   - libjinja built for the host by the same staging script (the committed
-//!     libjinja.a holds Mach-O objects).
-//! Windows reuses this graph without ds4, libwebp or Bonjour (src/windows_stubs.c), linking the
+//!   - system libwebp instead of Homebrew.
+//! Windows reuses this graph without libwebp or Bonjour (src/windows_stubs.c), linking the
 //! MSVC-built mlx + mlx-c staged in lib/mlx-win/{include,lib} and llama.cpp's release DLLs.
 //! `-Dunits` compiles the host, the MLX engine and the plugin groups as parallel objects, as on macOS
 //! (`macos.addServer`).
@@ -35,12 +32,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
     build_options.addOption([]const u8, "version", version);
     build_options.addOption(bool, "mas", false);
     build_options.addOption([]const u8, "mlx_c_version", mlx_c_version);
-    build_options.addOption([]const u8, "ds4_commit", b.option([]const u8, "ds4-commit", "Pinned ds4 submodule short commit") orelse config.readDs4Commit(b) orelse "unknown");
     build_options.addOption([]const u8, "llama_tag", config.readLlamaTag(b) orelse "unknown");
     build_options.addOption([]const u8, "git_sha", "");
     build_options.addOption(bool, "ios", false);
     build_options.addOption(bool, "units", units);
-    build_options.addOption(bool, "ds4_engine", !windows);
     build_options.addOption(bool, "llama_engine", true);
     // The corpus replay and benchmark tests run tens of seconds in Debug (#639), so
     // `zig build test` skips them and `zig build test -Dslow-tests` runs them.
@@ -48,11 +43,6 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
 
     const embedded: libs.Embedded = .init(b, target, optimize);
     const c_modules: libs.CModules = .init(b, target, optimize);
-    if (windows) b.dependOnDirectoryContents(b.path("lib/jinja_cpp"));
-    const has_win_jinja = windows and blk: {
-        config.buildRootHandle(b).access(b.graph.io, "lib/jinja_cpp/libjinja-windows.a", .{}) catch break :blk false;
-        break :blk true;
-    };
 
     // The server and its unit tests (`zig build test`, root src/tests.zig) share one module setup.
     const mlx_stamp = config.mlxStampModule(b, if (windows) "lib/mlx-win/.version" else "lib/mlx/.version");
@@ -68,27 +58,12 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
                 .{ .name = "build_options", .module = build_options.createModule() },
                 .{ .name = "mlx_stamp", .module = mlx_stamp },
                 .{ .name = "mlx_steel_sources", .module = embedded.mlx_steel_sources },
-                .{ .name = "opencode2_plugin", .module = embedded.opencode2_plugin },
                 .{ .name = "agent_skills", .module = embedded.agent_skills },
-                .{ .name = "jinja_c", .module = c_modules.jinja_c },
                 .{ .name = "stb", .module = c_modules.stb },
                 .{ .name = "webp", .module = c_modules.webp },
             },
         });
 
-        // Jinja2 template engine — same vendored sources as the macOS graph, built
-        // as an ELF static lib by scripts/build-mlx-linux.sh (zig c++).
-        _ = libs.addExl3Module(b, mod, target, optimize);
-        if (has_win_jinja) {
-            mod.addObjectFile(b.path("lib/jinja_cpp/libjinja-windows.a"));
-        } else if (windows) {
-            mod.addCSourceFiles(.{
-                .root = b.path("lib/jinja_cpp"),
-                .files = &.{ "caps.cpp", "jinja_string.cpp", "jinja_wrapper.cpp", "lexer.cpp", "parser.cpp", "runtime.cpp", "value.cpp" },
-                .flags = &.{ "-std=c++17", "-O2", "-DNDEBUG" },
-            });
-        } else mod.addObjectFile(b.path("lib/jinja_cpp/libjinja-linux.a"));
-        mod.addIncludePath(b.path("lib/jinja_cpp"));
         libs.addVendoredSources(b, mod);
 
         // ANE offload C ABI → unavailable stubs on Linux (src/ane_stub.c); ane.zig
@@ -106,11 +81,10 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
             continue;
         }
         libs.addMlxLib(b, mod);
-        libs.addDs4LinuxLib(b, mod);
         libs.addLlamaLib(b, mod);
         // ELF has no @loader_path: the Mach-O rpaths emitted above are inert here,
         // so the loader never finds libmlxc.so. Mirror them in $ORIGIN form.
-        for ([_][]const u8{ "mlx/lib", "llama/lib", "ds4-linux" }) |dir| {
+        for ([_][]const u8{ "mlx/lib", "llama/lib" }) |dir| {
             mod.addRPath(.{ .cwd_relative = b.fmt("$ORIGIN/../../lib/{s}", .{dir}) });
             mod.addRPath(.{ .cwd_relative = b.fmt("$ORIGIN/../../../lib/{s}", .{dir}) });
         }
@@ -130,7 +104,7 @@ pub fn add(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builti
         .win32_manifest = if (windows) b.path("src/windows/mlx-serve.manifest") else null,
     });
     // Warm-run trade-off: `linker_allow_shlib_undefined` skips transitive CUDA/BLAS shared-lib
-    // resolution in libds4.so/libmlx.so at link time; CI verifies direct DT_NEEDED/RUNPATH via `readelf -d`
+    // resolution in libmlx.so at link time; CI verifies direct DT_NEEDED/RUNPATH via `readelf -d`
     // on every run and runs `ldd` on cold builds.
     if (!windows) exe.linker_allow_shlib_undefined = true;
     const units_step = b.step("units", "Compile every unit (-Dunits: host, engine, plugin groups) without linking");
@@ -197,8 +171,8 @@ fn addUnit(b: *std.Build, mod: *std.Build.Module, units_step: *std.Build.Step, u
     units_step.dependOn(&b.addInstallFile(obj.getEmittedBin(), b.fmt("units/{s}.o", .{file})).step);
 }
 
-/// A unit's module rooted at `root`: the exe module's imports and include dirs, its own absorbed EXL3 module, and no C
-/// sources or system libraries (the exe links those once).
+/// A unit's module rooted at `root`: the exe module's imports and include dirs, and no C sources or system libraries
+/// (the exe links those once).
 fn unitModule(
     b: *std.Build,
     exe_mod: *std.Build.Module,
@@ -210,10 +184,9 @@ fn unitModule(
 ) *std.Build.Module {
     const m = b.createModule(.{ .root_source_file = b.path(root), .target = target, .optimize = optimize, .strip = strip, .link_libcpp = true });
     var it = exe_mod.import_table.iterator();
-    while (it.next()) |e| if (!std.mem.eql(u8, e.key_ptr.*, "sushi_exl3")) m.addImport(e.key_ptr.*, e.value_ptr.*);
+    while (it.next()) |e| m.addImport(e.key_ptr.*, e.value_ptr.*);
     m.include_dirs.appendSlice(b.allocator, includes) catch @panic("OOM");
     if (target.result.os.tag != .windows) libs.addMlxLib(b, m);
-    _ = libs.addExl3Module(b, m, target, optimize);
     return m;
 }
 
@@ -235,20 +208,8 @@ fn verifyMlxStageLinux(b: *std.Build) void {
         );
         std.process.exit(1);
     }
-    // The server embeds files from the opencode2 submodule
-    // (lib/opencode2_plugin.zig @embedFile). A missing checkout surfaces as a
-    // cryptic FileNotFound mid-compile, so check it at configure time.
-    root.access(b.graph.io, "lib/opencode2-mlx-serve/LICENSE", .{}) catch {
-        std.debug.print(
-            "\n[mlx-serve] lib/opencode2-mlx-serve is not checked out. Run:\n" ++
-                "  git submodule update --init lib/opencode2-mlx-serve\n\n",
-            .{},
-        );
-        std.process.exit(1);
-    };
-    // The embedded engines (ds4 on CUDA, llama.cpp's CUDA release).
+    // The embedded engine (llama.cpp's CUDA release).
     for ([_][2][]const u8{
-        .{ "lib/ds4-linux/libds4.so", "git submodule update --init lib/ds4 && ./scripts/build-ds4-linux.sh" },
         .{ "lib/llama/lib/libllama.so", "./scripts/fetch-llama.sh" },
     }) |stage| {
         root.access(b.graph.io, stage[0], .{}) catch {

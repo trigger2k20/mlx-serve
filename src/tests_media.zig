@@ -1,6 +1,5 @@
 //! Split unit-test root: pure-SDK media/3D/audio/image/video/decision plugins, sdk/media, sdk/mesh and sdk/decision.
 
-// pub: Sushi's EXL3 module (src/sdk/quant/exl3/sushi) reaches these through its host root.
 pub const mlx = @import("mlx/ffi.zig");
 pub const io_util = @import("sdk/util/io_util.zig");
 pub const log = @import("sdk/util/log.zig");
@@ -69,10 +68,17 @@ test {
     _ = @import("sdk/media/png.zig");
     _ = @import("sdk/media/jpeg.zig");
     _ = @import("sdk/media/preview.zig");
+    _ = @import("sdk/media/preview_mlx.zig");
     _ = @import("sdk/mesh/marching_cubes.zig");
     _ = @import("sdk/mesh/glb.zig");
     _ = @import("plugins/hunyuan3d/hunyuan3d.zig");
     _ = @import("plugins/acestep/acestep.zig");
+    _ = @import("plugins/acemusic/stages.zig");
+    _ = @import("plugins/acemusic/output.zig");
+    _ = @import("plugins/acemusic/decoder.zig");
+    _ = @import("plugins/acemusic/dit.zig");
+    _ = @import("plugins/acemusic/lm.zig");
+    _ = @import("plugins/acemusic/qwen35.zig");
     _ = @import("plugins/music3/music3.zig");
     _ = @import("plugins/stable_audio3/stable_audio.zig");
     _ = @import("plugins/yue2/yue2.zig");

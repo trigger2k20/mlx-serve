@@ -1,5 +1,9 @@
 import Foundation
 
+enum PleGather: String, Codable, CaseIterable {
+    case auto, gpu, host
+}
+
 /// The voice backend for hands-free mode.
 enum VoiceEngine: String, Codable, CaseIterable, Sendable {
     /// macOS `AVSpeechSynthesizer`. No download, no GPU, but robotic.
@@ -161,10 +165,9 @@ struct ServerOptions: Codable, Equatable {
     var aneSlots: Int = 1
 
     // Performance (server-launch flags)
-    /// Continuous batching: max in-flight chat requests batched through one
-    /// forward pass. 1 = serial (default). Hybrid SSM / MoE models clamp to 1
-    /// regardless. Pure-attention dense models pick up ~1.6× at 4-way.
+    /// Sizes the queue and limits admission during prefill. Decode batches independently.
     var maxConcurrent: Int = 1
+    static let concurrentRequestRange = 1...64
     /// KV-cache quantization scheme. `off` = dense bf16. `int4` / `int8` apply
     /// affine quant.
     var kvQuant: KVQuant = .off
@@ -174,13 +177,12 @@ struct ServerOptions: Codable, Equatable {
     /// Hot prefix cache entry count. Used only while RAM retention is enabled. The launcher
     /// RAM-clamps the emitted value via `ramCappedPrefixCacheEntries`.
     var prefixCacheEntries: Int = 8
+    static let prefixEntryRange = 1...64
     /// Hot prefix cache memory budget. `2GB`, `512MB`, etc. `0` or `off`
     /// disables the byte cap (count cap still applies). Empty = server default
     /// (2GB, or one session at the working context on qwen4_exp when larger).
     var prefixCacheMem: String = ""
-    /// `--ple-gpu`: Qwen3.8-Flash-Next keeps its ~30 GB n-gram table resident for the GPU
-    /// gather. OFF matches the server: rows are read from the mmapped file on demand.
-    var pleGpu: Bool = false
+    var pleGather: PleGather = .auto
     /// SSD tier for the prefix cache. OFF by default because it can persist
     /// gigabytes of KV under ~/.mlx-serve/kv-cache. When on, seen prefixes
     /// survive restarts + RAM evictions (turns a cold 30-50 s long-context
@@ -228,7 +230,7 @@ struct ServerOptions: Codable, Equatable {
 
     // MARK: Engines
     /// `--mlx-gguf`. EXPERIMENTAL: lib/mlx-serve-gguf claims the `.gguf` files
-    /// it can serve on MLX itself; the rest still go to ds4 / llama.cpp. Off,
+    /// it can serve on MLX itself; the rest still go to llama.cpp. Off,
     /// mirroring main.zig `mlx_gguf_enabled = false`.
     var mlxGguf: Bool = false
 
@@ -251,21 +253,12 @@ struct ServerOptions: Codable, Equatable {
     /// llama.cpp prefill batch in tokens; 0 = libllama's default (512).
     var llamaUbatch: Int = 0
 
-    // MARK: ds4-only (DeepSeek-V4-Flash engine)
-    /// When true, launch with `--ssd-streaming` so the embedded ds4 engine
-    /// streams expert weights from SSD instead of holding the whole model
-    /// resident (skips full residency + Metal warmup). Lets DeepSeek-V4-Flash
-    /// run on a Mac whose RAM can't hold the full model. ds4-only — the MLX and
-    /// llama.cpp engines ignore the flag. Default off mirrors main.zig
-    /// `ds4_ssd_streaming = false`.
-    var ssdStreaming: Bool = false
-
     // MARK: All engines
     /// Per-LoadedModel LRU cache of chat-template render + tokenize
-    /// results. Applies to MLX, llama.cpp, and ds4 — same handler
+    /// results. Applies to MLX and llama.cpp — same handler
     /// boundary on every path. 0 disables.
     var tokenizeCacheEntries: Int = 4
-    /// `--prefill-chunk` (MLX and ds4): the widest prefill chunk in tokens, a ceiling the
+    /// `--prefill-chunk` (MLX): the widest prefill chunk in tokens, a ceiling the
     /// model's own cap still applies below. 0 = the server sizes it for this Mac (flag absent).
     var prefillChunk: Int = 0
 
@@ -319,6 +312,10 @@ struct ServerOptions: Codable, Equatable {
     /// ON = ⌘Q closes the app's windows and keeps the app and the server
     /// running in the menu bar (`QuitCommand`). App-level, like `sandbox`.
     var quitKeepsRunning: Bool = false
+
+    /// ON = a server that exits on its own while serving is relaunched with its own arguments, with backoff
+    /// (`CrashRestartPolicy`), before the crash alert shows. App-level, like `quitKeepsRunning`.
+    var restartOnCrash: Bool = false
 
     // MARK: Voice clone (app-level — NOT a server-launch flag, NOT per-request)
     /// Absolute path to the normalized voice-clone reference clip (24 kHz mono
@@ -586,7 +583,7 @@ struct ServerOptions: Codable, Equatable {
         hotPrefixCacheEnabled == other.hotPrefixCacheEnabled &&
         prefixCacheEntries == other.prefixCacheEntries &&
         prefixCacheMem == other.prefixCacheMem &&
-        pleGpu == other.pleGpu &&
+        pleGather == other.pleGather &&
         enablePrefixCacheDisk == other.enablePrefixCacheDisk &&
         prefixCacheDisk == other.prefixCacheDisk &&
         maxResidentMemGB == other.maxResidentMemGB &&
@@ -598,7 +595,6 @@ struct ServerOptions: Codable, Equatable {
         llamaCacheEntries == other.llamaCacheEntries &&
         llamaMtpDrafts == other.llamaMtpDrafts &&
         llamaUbatch == other.llamaUbatch &&
-        ssdStreaming == other.ssdStreaming &&
         mlxGguf == other.mlxGguf &&
         tokenizeCacheEntries == other.tokenizeCacheEntries &&
         prefillChunk == other.prefillChunk
@@ -785,7 +781,11 @@ struct ServerOptions: Codable, Equatable {
         if !trimmedPrefixMem.isEmpty {
             args += ["--prefix-cache-mem", trimmedPrefixMem]
         }
-        if pleGpu { args += ["--ple-gpu"] }
+        switch pleGather {
+        case .auto: break
+        case .host: args.append("--no-ple-gpu")
+        case .gpu: args.append("--ple-gpu")
+        }
         // ALWAYS emit — the SSD tier can persist gigabytes of KV, so the app is
         // authoritative: `off` when the toggle is off (regardless of any server
         // default), the chosen size when on. Mirrors the prefix-cache-entries
@@ -827,7 +827,7 @@ struct ServerOptions: Codable, Equatable {
         if llamaUbatch != 0 {
             args += ["--llama-ubatch", "\(llamaUbatch)"]
         }
-        // All-engines knob — applies to MLX, llama, and ds4 alike.
+        // All-engines knob — applies to MLX and llama alike.
         if tokenizeCacheEntries != 4 {
             args += ["--tokenize-cache-entries", "\(tokenizeCacheEntries)"]
         }
@@ -841,12 +841,6 @@ struct ServerOptions: Codable, Equatable {
         }
         if let gib = osReserveGiB {
             args += ["--os-reserve-gib", "\(gib)"]
-        }
-        // ds4-only opt-in: stream DeepSeek-V4-Flash experts from SSD. The MLX
-        // and llama.cpp engines ignore the flag, so it's safe to leave in argv
-        // across engine switches; omitted by default to keep full residency.
-        if ssdStreaming {
-            args += ["--ssd-streaming"]
         }
         if mlxGguf {
             args += ["--mlx-gguf"]
@@ -932,6 +926,9 @@ extension ServerOptions {
     private enum LegacyDecodeAttnQuantKey: String, CodingKey {
         case decodeAttnQuant
     }
+    private enum LegacyPleKey: String, CodingKey {
+        case pleGpuHostRead
+    }
     private enum LegacyOsMemoryReserveKey: String, CodingKey {
         case osMemoryReserve
     }
@@ -996,7 +993,11 @@ extension ServerOptions {
         }
         if let v = storedPrefixEntries { prefixCacheEntries = max(v, 1) }
         if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheMem) { prefixCacheMem = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .pleGpu) { pleGpu = v }
+        if let value = try c.decodeIfPresent(String.self, forKey: .pleGather) {
+            pleGather = PleGather(rawValue: value) ?? .auto
+        } else if try decoder.container(keyedBy: LegacyPleKey.self).decodeIfPresent(Bool.self, forKey: .pleGpuHostRead) == true {
+            pleGather = .host
+        }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .enablePrefixCacheDisk) { enablePrefixCacheDisk = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .prefixCacheDisk) { prefixCacheDisk = v }
         if !c.contains(.hotPrefixCacheEnabled) && storedPrefixEntries == 0 { enablePrefixCacheDisk = false }
@@ -1015,7 +1016,6 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaCacheEntries) { llamaCacheEntries = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaMtpDrafts) { llamaMtpDrafts = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .llamaUbatch) { llamaUbatch = v }
-        if let v = try c.decodeIfPresent(Bool.self, forKey: .ssdStreaming) { ssdStreaming = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .mlxGguf) { mlxGguf = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .tokenizeCacheEntries) { tokenizeCacheEntries = v }
         if let v = try c.decodeIfPresent(Int.self, forKey: .prefillChunk) { prefillChunk = v }
@@ -1033,6 +1033,7 @@ extension ServerOptions {
         if let v = try c.decodeIfPresent(SandboxConfig.self, forKey: .sandbox) { sandbox = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .toolsOnlyWhenAsked) { toolsOnlyWhenAsked = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .quitKeepsRunning) { quitKeepsRunning = v }
+        if let v = try c.decodeIfPresent(Bool.self, forKey: .restartOnCrash) { restartOnCrash = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .voiceClonePath) { voiceClonePath = v }
         if let v = try c.decodeIfPresent(Bool.self, forKey: .voiceCloneEnabled) { voiceCloneEnabled = v }
         if let v = try c.decodeIfPresent(String.self, forKey: .voiceCloneLabel) { voiceCloneLabel = v }
@@ -1188,8 +1189,8 @@ extension ServerOptions {
             explainer: "The model both Macs serve together; the other Mac needs the same model in its library.",
             needsRestart: true),
         "clusterDevice": .init(
-            title: "Thunderbolt port",
-            explainer: "The port the cable to the other Mac is in.",
+            title: "Thunderbolt cables",
+            explainer: "The ports the cables to the other Mac are in, one row per cable. Cable 1 here is cable 1 on the other Mac, so list the cables in the same order on both Macs.",
             needsRestart: true),
         "clusterCoordinator": .init(
             title: "Host address",
@@ -1257,7 +1258,7 @@ extension ServerOptions {
             needsRestart: true),
         "maxConcurrent": .init(
             title: "Concurrent requests",
-            explainer: "How many requests the server works on at once.",
+            explainer: "Larger values let more requests queue and more short prompts start during a long prompt. Even at 1, replies can be generated together.",
             needsRestart: true),
         "decodeAttnQuant": .init(
             title: "Fast decode for bf16-attention models (recommended)",
@@ -1273,17 +1274,17 @@ extension ServerOptions {
             needsRestart: true),
         "prefixCacheEntries": .init(
             title: "Prefix cache entries",
-            explainer: "How many conversations to keep in memory.",
+            explainer: "Maximum number of saved prefixes. The memory cap can limit how many fit.",
             needsRestart: true),
         "prefixCacheMem": .init(
             title: "Prefix cache memory cap",
             explainer: "The most memory the conversation cache may use; leave blank to choose automatically.",
             needsRestart: true),
-        "pleGpu": .init(
-            title: "Keep n-gram table in memory (Qwen3.8-Flash-Next)",
-            explainer: "Faster long-context Qwen3.8 Flash Next replies for about 30 GB of extra memory.",
+        "pleGather": .init(
+            title: "N-gram table (PLE)",
+            explainer: "For Qwen3.8-Flash-Next and Qwen4 models with an n-gram table. Auto uses the GPU when there’s room for the table and a long context. GPU prioritizes the table when it fits. Host reads rows on demand.",
             needsRestart: true,
-            cost: "Memory: about 30 GB more while Qwen3.8-Flash-Next is loaded."),
+            cost: "GPU keeps the entire table in memory. Its size depends on the model."),
         "enablePrefixCacheDisk": .init(
             title: "SSD prefix cache",
             explainer: "Save conversations to disk so they pick up quickly after a restart.",
@@ -1332,13 +1333,9 @@ extension ServerOptions {
             title: "Prefill batch size",
             explainer: "How much of a prompt llama.cpp reads at a time; larger is faster but uses more memory.",
             needsRestart: true),
-        "ssdStreaming": .init(
-            title: "SSD weight streaming",
-            explainer: "Read a DeepSeek-V4 GGUF from disk so it runs, a bit slower, on Macs with less memory. MLX packs always load fully into memory.",
-            needsRestart: true),
         "prefillChunk": .init(
             title: "Prefill chunk",
-            explainer: "How many prompt tokens MLX and ds4 read at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts.",
+            explainer: "How many prompt tokens MLX reads at a time. Larger can be faster on long prompts but leaves the prompt cache a little less memory; smaller can avoid a GPU timeout on very long prompts.",
             needsRestart: true),
         "tokenizeCacheEntries": .init(
             title: "Tokenize cache entries",

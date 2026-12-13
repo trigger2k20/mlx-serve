@@ -157,6 +157,16 @@ struct Geo {
   static_assert(kTPR >= 1 && kTPR * kVPT == BK, "loader split");
 };
 
+// At BM32 each simdgroup loads exactly the 32 weight rows it consumes.
+template <typename G>
+METAL_FUNC void db_barrier() {
+  if constexpr (G::kBM == 32 && G::kTPR == 1) {
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  } else {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 // Affine: w = scale * q + bias computed in fp32 and rounded once to T, as
 // mlx's dequantize() does (scale * q is exact in fp32).
 template <typename T, int GS, int BITS>
@@ -203,17 +213,10 @@ struct Fp4Q {
     scales += n;
   }
   METAL_FUNC P params(const int g) const thread {
-    const uint b = scales[g];
-    if constexpr (GS == 16) {
-      const uint v = b & 0x7Fu;
-      const ushort u = ushort((v << 7) | (((v + 1u) >> 7) << 14) | ((b & 0x80u) << 8));
-      return P{float(as_type<half>(u)) * 256.0f};
-    }
-    return P{as_type<float>(b == 0u ? 0x400000u : (b << 23))};
+    return P{mlxserve_fp4_scale_of<GS>(uint(scales[g]))};
   }
   METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
-    const float v = float(as_type<half>(ushort((q & 0x7u) << 9))) * 16384.0f;
-    return static_cast<WT>(p.s * ((q & 0x8u) ? -v : v));
+    return static_cast<WT>(p.s * mlxserve_fp4_e2m1_value(q));
   }
 };
 
@@ -595,7 +598,7 @@ METAL_FUNC void gather_db(
     loader.fetch(0);
     loader.store(Ws);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  db_barrier<G>();
   for (int kb = 0; kb < K_it; kb++) {
     const bool more = kb + 1 < K_it;
     if (more && loads) {
@@ -642,7 +645,7 @@ METAL_FUNC void gather_db(
     if (more && loads) {
       loader.store(Ws + ((kb + 1) & 1) * kTile);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    db_barrier<G>();
   }
 
   device T* yb = y + size_t(row_start + m0) * N + y_col + kSN * (sgid % kWN);

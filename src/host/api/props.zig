@@ -102,10 +102,11 @@ fn batchingPropsJson(allocator: std.mem.Allocator, why: scheduler_mod.BatchVerdi
     });
 }
 
-/// The /props "ngram_warm" object; absent when no table is warming.
-pub fn ngramWarmPropsJson(allocator: std.mem.Allocator, bytes: u64, total: u64) ![]u8 {
+/// The /props "ngram_warm" object; absent when no table is open. `bytes` is the warm pass's progress
+/// over `total`; `resident` is what the page cache holds now.
+pub fn ngramWarmPropsJson(allocator: std.mem.Allocator, bytes: u64, total: u64, resident: u64) ![]u8 {
     if (total == 0) return allocator.dupe(u8, "");
-    return std.fmt.allocPrint(allocator, ",\"ngram_warm\":{{\"bytes\":{d},\"total\":{d}}}", .{ bytes, total });
+    return std.fmt.allocPrint(allocator, ",\"ngram_warm\":{{\"bytes\":{d},\"total\":{d},\"resident\":{d}}}", .{ bytes, total, resident });
 }
 
 /// The /props "cache_transfer" object: advertises whether HTTP and RDMA KV-cache transfer are enabled.
@@ -141,12 +142,11 @@ const PropsSettings = struct {
 
 const PropsEngine = @import("../engines/served.zig").Kind;
 
-/// ds4 and llama.cpp bypass generate.zig: MLX decode levers, PLD and the MLX drafters never run there.
+/// llama.cpp and the other engines beside MLX bypass generate.zig: MLX decode levers, PLD and the MLX drafters never run there.
 fn embeddedEngineSettings(st: PropsSettings, engine: PropsEngine, engine_mtp: bool) PropsSettings {
     if (engine == .mlx) return st;
     var out = st;
     out.engine = @tagName(engine);
-    if (engine == .ds4) out.kv_quant = "off";
     out.decode_attn_quant = false;
     out.prefill_chunk = 0;
     out.mtp_loaded = engine_mtp;
@@ -294,13 +294,13 @@ pub fn handleProps(allocator: std.mem.Allocator, stream: *Conn, lm: *LoadedModel
     var active_mem: usize = 0;
     var peak_mem: usize = 0;
     // MLX's reclaimable buffer pool. Always read from MLX — the embedded
-    // engines don't feed it, so it correctly reads ~0 on a ds4/llama session
+    // engines don't feed it, so it correctly reads ~0 on a llama.cpp session
     // rather than needing a per-engine branch.
     var cache_mem: usize = 0;
     _ = mlx.mlx_get_cache_memory(&cache_mem);
     if (lm.servesGguf()) {
-        // A GGUF engine allocates outside MLX's counters: what it says it holds (ds4: the GGUF and its
-        // session's KV/scratch; llama.cpp: the GGUF, its KV unexposed), so the app's memory bar is not 0/0.
+        // A GGUF engine allocates outside MLX's counters: what it says it holds (llama.cpp: the
+        // GGUF, its KV unexposed), so the app's memory bar is not 0/0.
         active_mem = @intCast(lm.engine.?.residentBytes());
         peak_mem = active_mem;
     } else {
@@ -568,20 +568,15 @@ test "settingsPropsJson: /props reports the prefill decode share" {
 test "embeddedEngineSettings: an engine-backed model reports only the levers its engine runs" {
     const base: PropsSettings = .{ .engine = "mlx", .kv_quant = "8", .kv_attn_mode = .auto, .decode_attn_quant = true, .prefill_chunk = 8192, .mtp_loaded = false, .mtp_default_on = false, .mtp_acceptance = .exact, .mtp_depth = 0, .mtp_adaptive = true, .max_mtp_ctx = 0, .drafter = "assistant", .pld = .{ .enable = true, .draft_len = 5, .key_len = 3 }, .max_concurrent = 4, .prefix_cache_mem_bytes = 2048, .prefix_cache_disk_bytes = 0, .prefill_decode_share = 0.5 };
 
-    const ds4 = embeddedEngineSettings(base, .ds4, true);
-    try testing.expectEqualStrings("ds4", ds4.engine);
-    try testing.expectEqualStrings("off", ds4.kv_quant);
-    try testing.expect(!ds4.decode_attn_quant and !ds4.pld.enable and !ds4.mtp_adaptive);
-    try testing.expect(ds4.mtp_loaded and ds4.mtp_default_on);
-    try testing.expectEqualStrings("none", ds4.drafter);
-    try testing.expectEqual(@as(usize, 0), ds4.prefill_chunk);
-    try testing.expectEqual(@as(f32, 0), ds4.prefill_decode_share);
-
     const llama = embeddedEngineSettings(base, .llama, false);
     try testing.expectEqualStrings("llama", llama.engine);
     try testing.expectEqualStrings("8", llama.kv_quant);
     try testing.expect(!llama.decode_attn_quant and !llama.pld.enable and !llama.mtp_default_on);
     try testing.expectEqual(@as(f32, 0), llama.prefill_decode_share);
+    const llama_mtp = embeddedEngineSettings(base, .llama, true);
+    try testing.expect(llama_mtp.mtp_loaded and llama_mtp.mtp_default_on and !llama_mtp.mtp_adaptive);
+    try testing.expectEqualStrings("none", llama_mtp.drafter);
+    try testing.expectEqual(@as(usize, 0), llama_mtp.prefill_chunk);
 
     // The Neural Engine: none of the MLX levers either.
     const ane = embeddedEngineSettings(base, .ane, false);
@@ -594,13 +589,13 @@ test "embeddedEngineSettings: an engine-backed model reports only the levers its
 }
 
 test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
-    const none = try ngramWarmPropsJson(testing.allocator, 0, 0);
+    const none = try ngramWarmPropsJson(testing.allocator, 0, 0, 0);
     defer testing.allocator.free(none);
     try testing.expectEqualStrings("", none);
 
-    const frag = try ngramWarmPropsJson(testing.allocator, 17_179_869_184, 54_975_581_388);
+    const frag = try ngramWarmPropsJson(testing.allocator, 17_179_869_184, 54_975_581_388, 12_884_901_888);
     defer testing.allocator.free(frag);
-    try testing.expectEqualStrings(",\"ngram_warm\":{\"bytes\":17179869184,\"total\":54975581388}", frag);
+    try testing.expectEqualStrings(",\"ngram_warm\":{\"bytes\":17179869184,\"total\":54975581388,\"resident\":12884901888}", frag);
 
     var config = model_mod.ModelConfig{};
     config.model_type = "qwen4_exp";
@@ -611,6 +606,7 @@ test "ngramWarmPropsJson: /props names how far the qwen4 ngram warm has got" {
     const w = (parsed.value.object.get("ngram_warm") orelse return error.MissingNgramWarm).object;
     try testing.expectEqual(@as(i64, 17_179_869_184), w.get("bytes").?.integer);
     try testing.expectEqual(@as(i64, 54_975_581_388), w.get("total").?.integer);
+    try testing.expectEqual(@as(i64, 12_884_901_888), w.get("resident").?.integer);
 
     // Both fragments splice at the same slot, so an ANE boot on a qwen4 pack
     // must still parse.

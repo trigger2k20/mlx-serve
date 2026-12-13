@@ -1104,9 +1104,13 @@ private struct ThunderboltClusterSectionContent: View {
         ServerLaunchDirty(current: appState.serverOptions, last: server.liveLaunchedOptions)
     }
     private var options: ServerOptions { appState.serverOptions }
-    private var port: RdmaPort? {
-        let dev = ClusterSetup.device(options, ports: { ports })
-        return ports.first { $0.device == dev }
+    /// The ports this Mac uses, cable by cable.
+    private var devices: [String] { ClusterSetup.devices(options.clusterDevice, ports: { ports }) }
+    private var port: RdmaPort? { ports.first { $0.device == devices.first } }
+    private var unplugged: [String] { ClusterSetup.unplugged(options.clusterDevice, ports: ports) }
+
+    private func interfaces(_ devices: [String]) -> String {
+        devices.map(RdmaPort.interface).joined(separator: " + ")
     }
 
     var body: some View {
@@ -1133,9 +1137,9 @@ private struct ThunderboltClusterSectionContent: View {
     }
 
     private var pair: ThunderboltPair {
-        let up = ports.first(where: \.active)
-        let addressed = up.map { ClusterSetup.ipv4(on: $0.interface) == ClusterSetup.linkAddress(options.clusterRole) } ?? false
-        return .of(ports: ports, role: options.clusterRole, hasAddress: addressed, cluster: server.cluster, leader: leader)
+        let addressed = ClusterSetup.addressed(options.clusterRole, devices: devices)
+        return .of(ports: ports, role: options.clusterRole, hasAddress: addressed, cluster: server.cluster, leader: leader,
+                   unplugged: unplugged)
     }
 
     /// The models a pair can run, video first.
@@ -1173,7 +1177,12 @@ private struct ThunderboltClusterSectionContent: View {
                 Text("To turn it on, on both Macs: shut down, then hold the power button until Options appears and open it. Choose Utilities ▸ Terminal, type rdma_ctl enable, press Return, and restart.")
                     .font(.app(.caption2)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             case .noCable:
-                status(L10n.text("Connect the other Mac to this one with a Thunderbolt 5 cable."), "cable.connector", .secondary)
+                if unplugged.isEmpty {
+                    status(L10n.text("Connect the other Mac to this one with a Thunderbolt 5 cable."), "cable.connector", .secondary)
+                } else {
+                    status(L10n.format("No cable in %@.", interfaces(unplugged)), "cable.connector", .orange)
+                    unpairButton
+                }
             case .ready(let leader):
                 if let leader, !leadInstead {
                     let model = server.lanPeers[leader]?.leads ?? ""
@@ -1330,7 +1339,7 @@ private struct ThunderboltClusterSectionContent: View {
                     Text("Host").tag(ClusterRole.host)
                     Text("Worker").tag(ClusterRole.worker)
                 }
-                .labelsHidden().pickerStyle(.segmented).frame(width: 220)
+                .labelsHidden().pickerStyle(.segmented)
             }
             .task { ports = await Task.detached { ClusterSetup.ports() }.value }
         }
@@ -1338,13 +1347,7 @@ private struct ThunderboltClusterSectionContent: View {
             linkRow
             if let m = meta["clusterDevice"], ports.count > 1 {
                 SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.clusterDevice)) {
-                    Picker("", selection: $appState.serverOptions.clusterDevice) {
-                        Text("Automatic").tag("")
-                        ForEach(ports, id: \.device) { p in
-                            Text(verbatim: "\(p.interface)\(p.active ? "" : " (no cable)")").tag(p.device)
-                        }
-                    }
-                    .labelsHidden().frame(width: 200)
+                    cableList
                 }
             }
         }
@@ -1352,22 +1355,57 @@ private struct ThunderboltClusterSectionContent: View {
         if options.clusterRole == .worker { workerRows }
     }
 
+    /// One row per cable, in cable order: cable k here is cable k on the other Mac.
+    @ViewBuilder private var cableList: some View {
+        let rows = CableList.rows(options.clusterDevice)
+        VStack(alignment: .trailing, spacing: 6) {
+            ForEach(Array(rows.enumerated()), id: \.element) { index, port in
+                HStack(spacing: 6) {
+                    Text(L10n.format("Cable %d", index + 1)).font(.app(.caption)).foregroundStyle(.secondary)
+                    Picker("", selection: Binding(get: { port }, set: { chosen in
+                        appState.serverOptions.clusterDevice = CableList.device(CableList.setting(rows, at: index, to: chosen))
+                    })) {
+                        if rows.count == 1 { Text("Automatic").tag("") }
+                        ForEach(CableList.choices(row: index, rows: rows, ports: ports), id: \.device) { p in
+                            Text(verbatim: "\(p.interface)\(p.active ? "" : " (no cable)")").tag(p.device)
+                        }
+                    }
+                    .labelsHidden().frame(width: 150)
+                    if rows.count > 1 {
+                        Button {
+                            appState.serverOptions.clusterDevice = CableList.device(CableList.removing(rows, at: index))
+                        } label: { Image(systemName: "minus.circle") }
+                        .buttonStyle(.borderless).foregroundStyle(.secondary)
+                        .help("Remove this cable")
+                    }
+                }
+            }
+            if let more = CableList.adding(rows, ports: ports) {
+                Button("Add cable") { appState.serverOptions.clusterDevice = CableList.device(more) }
+                    .buttonStyle(.borderless).font(.app(.caption))
+            }
+        }
+    }
+
     /// The cable and its address: RDMA carries nothing until the port has one.
     @ViewBuilder private var linkRow: some View {
         SettingsRow(title: L10n.text("Link"), explainer: L10n.text("A Thunderbolt 5 cable straight between the two Macs, with RDMA turned on.")) {
             if let p = port, p.active {
-                if let ip = ClusterSetup.ipv4(on: p.interface) {
-                    Label(L10n.format("%@ connected · %@", p.interface, ip), systemImage: "checkmark.circle.fill")
+                if ClusterSetup.addressed(options.clusterRole, devices: devices) {
+                    let ips = devices.compactMap { ClusterSetup.ipv4(on: RdmaPort.interface($0)) }
+                    Label(L10n.format("%@ connected · %@", interfaces(devices), ips.joined(separator: ", ")), systemImage: "checkmark.circle.fill")
                         .foregroundStyle(.green).font(.app(.caption))
                 } else {
-                    Button(L10n.format("Set up %@…", p.interface)) {
-                        setupError = ThunderboltAddressJob.apply(options.clusterRole)
+                    Button(L10n.format("Set up %@…", interfaces(devices))) {
+                        setupError = ThunderboltAddressJob.apply(options.clusterRole, devices: ClusterSetup.chosen(options.clusterDevice))
                         ports = ClusterSetup.ports()
                     }
                     .help(L10n.text("Gives the port its cluster address; the first time macOS asks for your password, and it stays set up after restarts."))
                 }
             } else if ports.isEmpty {
                 Text("RDMA is off: run `rdma_ctl enable` in Recovery").font(.app(.caption)).foregroundStyle(.orange)
+            } else if !unplugged.isEmpty {
+                Text(L10n.format("No cable in %@.", interfaces(unplugged))).font(.app(.caption)).foregroundStyle(.orange)
             } else {
                 Text("No cable on a Thunderbolt 5 port").font(.app(.caption)).foregroundStyle(.orange)
             }
@@ -1386,7 +1424,7 @@ private struct ThunderboltClusterSectionContent: View {
                         Text(verbatim: m.name).tag(m.path)
                     }
                 }
-                .labelsHidden().frame(width: 260)
+                .labelsHidden()
             }
         }
         if videoModel {
@@ -1400,7 +1438,7 @@ private struct ThunderboltClusterSectionContent: View {
                     Text("By layers").tag(ClusterMode.pipeline)
                     Text("By experts").tag(ClusterMode.tensor)
                 }
-                .labelsHidden().pickerStyle(.segmented).frame(width: 220)
+                .labelsHidden().pickerStyle(.segmented)
             }
         }
         SettingsRow(title: L10n.text("Status"), explainer: L10n.format("The worker joins at %@.", ClusterSetup.coordinator(options, ports: { ports }))) {
@@ -2053,6 +2091,14 @@ private struct ServerSectionContent: View {
                 .toggleStyle(.switch).font(.app(.body))
         }
         SettingsRow(
+            title: "Restart the server if it exits on its own",
+            explainer: "Starts it again with the same settings, up to five times, before showing the crash report."
+        ) {
+            Toggle("", isOn: $appState.serverOptions.restartOnCrash)
+                .labelsHidden()
+                .toggleStyle(.switch).font(.app(.body))
+        }
+        SettingsRow(
             title: "Preload the model when the server starts",
             explainer: "Load your model when the server starts instead of at your first message."
         ) {
@@ -2096,7 +2142,6 @@ private struct ServerSectionContent: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(minWidth: 180)
                 .disabled(!appState.loadModelAtStart || appState.startupModelMode == .lastUsed)
 
                 if appState.startupModelMode == .lastUsed {
@@ -2206,7 +2251,7 @@ private struct ServerSectionContent: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(minWidth: 180).font(.app(.body))
+                .font(.app(.body))
             }
         }
         if let m = meta["logToFile"] {
@@ -2527,7 +2572,6 @@ private struct SpecDecodeSectionContent: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(width: 140)
                 .disabled(!appState.serverOptions.enableMTP).font(.app(.body))
             }
         }
@@ -2590,7 +2634,7 @@ private struct PerformanceSectionContent: View {
                 isDirty: dirty.dirty(\.maxConcurrent)
             ) {
                 VStack(alignment: .trailing, spacing: 4) {
-                    Stepper(value: opts.maxConcurrent, in: 1...8) {
+                    Stepper(value: opts.maxConcurrent, in: ServerOptions.concurrentRequestRange) {
                         Text("\(appState.serverOptions.maxConcurrent)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -2733,7 +2777,7 @@ private struct MemorySectionContent: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(minWidth: 220).font(.app(.body))
+                .font(.app(.body))
             }
         }
         if showMLX {
@@ -2750,7 +2794,7 @@ private struct MemorySectionContent: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .frame(minWidth: 220).font(.app(.body))
+                    .font(.app(.body))
                 }
             }
             if let m = meta["hotPrefixCacheEnabled"] {
@@ -2778,7 +2822,7 @@ private struct MemorySectionContent: View {
                     explainer: m.explainer + capNote,
                     isDirty: dirty.dirty(\.prefixCacheEntries)
                 ) {
-                    Stepper(value: opts.prefixCacheEntries, in: 1...16) {
+                    Stepper(value: opts.prefixCacheEntries, in: ServerOptions.prefixEntryRange) {
                         Text("\(appState.serverOptions.prefixCacheEntries)")
                             .font(.app(.body).monospacedDigit())
                     }
@@ -2795,17 +2839,20 @@ private struct MemorySectionContent: View {
                         .frame(width: 110)
                 }
             }
-            if let m = meta["pleGpu"] {
+            if let m = meta["pleGather"] {
                 SettingsRow(
                     title: m.title,
                     explainer: m.explainer,
-                    isDirty: dirty.dirty(\.pleGpu),
+                    isDirty: dirty.dirty(\.pleGather),
                     cost: m.cost,
-                    costActive: appState.serverOptions.pleGpu
+                    costActive: appState.serverOptions.pleGather == .gpu
                 ) {
-                    Toggle("", isOn: opts.pleGpu)
-                        .labelsHidden()
-                        .toggleStyle(.switch).font(.app(.body))
+                    Picker(m.title, selection: opts.pleGather) {
+                        Text("Auto").tag(PleGather.auto)
+                        Text(verbatim: "GPU").tag(PleGather.gpu)
+                        Text("Host").tag(PleGather.host)
+                    }
+                    .labelsHidden().pickerStyle(.segmented).font(.app(.body))
                 }
             }
         }
@@ -2814,7 +2861,7 @@ private struct MemorySectionContent: View {
 
 // MARK: - Common-engine performance section
 
-/// Knobs that apply to every backend (MLX / llama.cpp / ds4). Today this
+/// Knobs that apply to every backend (MLX / llama.cpp). Today this
 /// is just the chat-template tokenize cache — the warm-path tokenize
 /// stripper that brought a 1813-token Gemma 4 repeat from 240 ms to
 /// 0.002 ms. Reorg-friendly: anything we add later that crosses engines
@@ -2924,7 +2971,7 @@ private struct CommonPerformanceSectionContent: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
-                .frame(minWidth: 140).font(.app(.body))
+                .font(.app(.body))
             }
         }
     }
@@ -2966,7 +3013,7 @@ private struct EnginesSectionContent: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .frame(minWidth: 260).font(.app(.body))
+                    .font(.app(.body))
                 }
             }
             if let m = meta["llamaCacheEntries"] {
@@ -2995,16 +3042,7 @@ private struct EnginesSectionContent: View {
                     }
                     .labelsHidden()
                     .pickerStyle(.menu)
-                    .frame(minWidth: 140).font(.app(.body))
-                }
-            }
-        }
-        EngineGroup(name: "ds4", blurb: "Serves DeepSeek-V4-Flash GGUF files.", boxed: grouped) {
-            if let m = meta["ssdStreaming"] {
-                SettingsRow(title: m.title, explainer: m.explainer, isDirty: dirty.dirty(\.ssdStreaming)) {
-                    Toggle("", isOn: opts.ssdStreaming)
-                        .labelsHidden()
-                        .toggleStyle(.switch).font(.app(.body))
+                    .font(.app(.body))
                 }
             }
         }
@@ -3054,6 +3092,7 @@ private struct InterfaceSectionContent: View {
     @AppStorage(InterfacePrefKey.showActivityPhrases) private var showActivityPhrases = true
     @AppStorage(InterfacePrefKey.terminalTheme) private var terminalThemeId = TerminalTheme.defaultId
     @AppStorage(InterfacePrefKey.terminalBackground) private var terminalBackgroundHex = ""
+    @AppStorage(InterfacePrefKey.terminalClipboard) private var terminalClipboard = false
     @AppStorage(InterfacePrefKey.audioPlayerStyle) private var audioPlayerStyle = AudioPlayerStyle.defaultStyle
 
     var body: some View {
@@ -3067,7 +3106,7 @@ private struct InterfaceSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 160).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Appearance", explainer: "Follow the system, or always use light or dark.") {
             Picker("", selection: $appearanceModeRaw) {
@@ -3077,7 +3116,7 @@ private struct InterfaceSectionContent: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 180).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Accent Color", explainer: "Color for buttons, links and your message bubbles.") {
             Picker("", selection: $accentColorRaw) {
@@ -3086,7 +3125,7 @@ private struct InterfaceSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 140).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Interface Text Size", explainer: "Size of the text in menus, lists and settings.") {
             Picker("", selection: Bindable(InterfaceTextScale.shared).size) {
@@ -3104,7 +3143,7 @@ private struct InterfaceSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 140).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Chat Column",
                     explainer: "How wide conversations are, also on ⌘⌥1–3.") {
@@ -3115,7 +3154,7 @@ private struct InterfaceSectionContent: View {
             }
             .labelsHidden()
             .pickerStyle(.segmented)
-            .frame(width: 220).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Compact Mode", explainer: "Less space between messages, also on ⌘⌥C.") {
             Toggle("", isOn: $compactMode)
@@ -3136,7 +3175,7 @@ private struct InterfaceSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 140).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Terminal Theme",
                     explainer: "Colors for new terminals; right-click a terminal to change just that one.") {
@@ -3146,7 +3185,7 @@ private struct InterfaceSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 160).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Terminal Background",
                     explainer: "Background color behind the terminal theme.") {
@@ -3159,6 +3198,12 @@ private struct InterfaceSectionContent: View {
                         .controlSize(.small)
                 }
             }
+        }
+        SettingsRow(title: "Terminal Clipboard",
+                    explainer: "Let programs in a terminal set your clipboard (OSC 52, e.g. a yank over ssh). Off keeps anything printed in a pane — a sandbox guest's output included — from replacing it.") {
+            Toggle("", isOn: $terminalClipboard)
+                .labelsHidden()
+                .toggleStyle(.switch).font(.app(.body))
         }
         SettingsRow(title: "Quick Launcher Shortcut",
                     explainer: "The key combo that opens the Quick Launcher from any app.") {
@@ -3252,7 +3297,7 @@ private struct TranscribeSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 260).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Meeting notes", explainer: nemotron ? "Nemotron 3.5 Transcribe writes the notes itself." : "The model that writes a title, summary, decisions and action items above each transcript.") {
             Picker("", selection: nemotron ? Binding<String>.constant("nemotron") : notesModel) {
@@ -3265,7 +3310,7 @@ private struct TranscribeSectionContent: View {
             }
             .labelsHidden()
             .disabled(nemotron)
-            .frame(width: 220).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Stop after silence", explainer: "Ends a recording when nothing has been heard for this long, then transcribes it.") {
             Picker("", selection: $appState.serverOptions.transcriptAutoStopMinutes) {
@@ -3275,7 +3320,7 @@ private struct TranscribeSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 140).font(.app(.body))
+            .font(.app(.body))
         }
         SettingsRow(title: "Start when the camera turns on", explainer: "Starts a transcript when an app such as Zoom, Teams or FaceTime turns on your camera.") {
             Toggle("", isOn: $appState.serverOptions.transcriptAutoStartCamera)
@@ -3784,7 +3829,7 @@ private struct MessagingSectionContent: View {
                 }
             }
             .labelsHidden()
-            .frame(width: 200).font(.app(.body))
+            .font(.app(.body))
         }
 
         // Allow-list / lock control.
@@ -3897,6 +3942,20 @@ private struct UpdatesSectionContent: View {
             Toggle("", isOn: Binding(
                 get: { updates.autoCheckEnabled },
                 set: { updates.autoCheckEnabled = $0 }))
+                .toggleStyle(.switch)
+                .labelsHidden().font(.app(.body))
+        }
+
+        SettingsRow(
+            title: "Include pre-releases",
+            explainer: "Also offer test builds published before a release. They get new models first and can have bugs."
+        ) {
+            Toggle("", isOn: Binding(
+                get: { updates.includePrereleases },
+                set: {
+                    updates.includePrereleases = $0
+                    if updates.autoCheckEnabled { Task { await updates.check() } }
+                }))
                 .toggleStyle(.switch)
                 .labelsHidden().font(.app(.body))
         }

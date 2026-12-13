@@ -171,6 +171,8 @@ pub const ForwardCtx = struct {
     /// the cache scheme is .affine (.off has no quant triple to consume).
     /// Default false → unchanged dense SDPA path.
     kv_attn_fused: bool = false,
+    /// Packed KV reads on open draft verifies when `kv_attn_fused` is false.
+    kv_attn_verify_fused: bool = false,
     /// The request's directional ablation (`abi.Forward.ablation`); null = none.
     ablation: ?@import("../../sdk/request/ablation.zig").Request = null,
     /// The request's LoRA adapter (`--lora-module` alias, `SubmitParams.adapter_id`); the plugin forward
@@ -204,7 +206,7 @@ pub const ForwardCtx = struct {
     qsa_pos_base: c_int = 0,
     /// MTP head draft row placed past dead history rows (`qwen4MtpForwardPlacedOn`), and its
     /// `[1]` int32 RoPE position. Null on every other forward.
-    head_place: ?*const HeadPlace = null,
+    head_place: ?*HeadPlace = null,
     head_rope_pos: mlx.mlx_array = .{ .ctx = null },
     /// qwen4_exp pipelined decode: the n-gram PLE rows are a HOST gather keyed
     /// on the token ids, and the pipelined step builds its graph on a token

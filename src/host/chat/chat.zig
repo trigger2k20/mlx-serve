@@ -53,6 +53,8 @@ pub const streamShouldBufferForTools = @import("reasoning/stream_gate.zig").stre
 pub const StreamThinkGate = @import("reasoning/stream_gate.zig").StreamThinkGate;
 pub const streamThinkGate = @import("reasoning/stream_gate.zig").streamThinkGate;
 pub const ThinkScan = @import("reasoning/stream_gate.zig").ThinkScan;
+pub const ToolScan = @import("reasoning/stream_gate.zig").ToolScan;
+pub const ReasoningScan = @import("reasoning/stream_gate.zig").ReasoningScan;
 pub const streamThinkGateScan = @import("reasoning/stream_gate.zig").streamThinkGateScan;
 pub const streamTailIsReasoning = @import("reasoning/stream_gate.zig").streamTailIsReasoning;
 pub const streamContentLead = @import("reasoning/stream_gate.zig").streamContentLead;
@@ -91,6 +93,7 @@ test {
     _ = @import("reasoning/think_tags.zig");
     _ = @import("render.zig");
     _ = @import("serialize.zig");
+    _ = @import("template/template.zig");
     _ = @import("template_load.zig");
     _ = @import("tools/ctrl_tags.zig");
     _ = @import("tools/dsml.zig");

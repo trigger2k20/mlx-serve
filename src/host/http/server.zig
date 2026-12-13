@@ -68,6 +68,9 @@ pub var g_api_key: ?[]const u8 = null;
 /// unless `--api-key` is set.
 pub var g_api_key_strict: bool = false;
 
+/// `--strict-model-ids`: a `model` that names nothing registered is a 404 instead of the default model's answer.
+pub var g_strict_model_ids: bool = false;
+
 /// `--ablation-profiles` + `--ablation-key-file` (`api/ablation.zig`), set once before serving; null = off.
 pub var g_ablation: ?@import("../api/ablation.zig").Set = null;
 
@@ -200,6 +203,7 @@ pub const ServerConfig = struct {
     /// hardcoded fallback. Request fields and generation-defaults rules outrank
     /// them (`resolveSampling`).
     default_temperature: ?f32 = null,
+    default_thinking_temperature: ?f32 = null,
     default_top_p: ?f32 = null,
     default_top_k: ?u32 = null,
     /// Default `max_tokens` for a request that omits the field (`--max-tokens N` in serve mode;
@@ -569,7 +573,7 @@ pub fn serve(
     }
 
     // ── LAN sharing/discovery (src/host/lan/lan.zig): started HERE — the one chokepoint
-    //    every serve path (model/headless/gen/ds4/llama) flows through — so the
+    //    every serve path (model/headless/gen/llama) flows through — so the
     //    advertised port is always the bound port. Bonjour being unavailable
     //    degrades to a warning; it must never kill the server.
     if (g_lan_share_spec != null or g_lan_discover) {

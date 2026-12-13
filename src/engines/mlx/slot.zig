@@ -125,6 +125,7 @@ pub const Slot = struct {
     pld_key_len: u32,
     /// Phase 2 (Plan ricky): see SubmitParams.kv_attn_fused.
     kv_attn_fused: bool,
+    kv_attn_verify_fused: bool,
     cached_tokens: u32,
     logprobs_n: u32,
     /// A spoken reply (`SubmitParams.speech`).
@@ -255,7 +256,7 @@ pub const Slot = struct {
         const slot = try allocator.create(Slot);
         errdefer allocator.destroy(slot);
 
-        // A model on an engine beside MLX (ds4, llama.cpp, the Neural Engine): skip all MLX per-slot
+        // A model on an engine beside MLX (llama.cpp, the Neural Engine): skip all MLX per-slot
         // allocations — the engine owns its own KV cache and forward. Build
         // sentinel-empty fields so `Slot.deinit` is well-defined on both paths.
         const is_embedded = params.model.engineBacked();
@@ -265,6 +266,7 @@ pub const Slot = struct {
         // zero-layer shell so `Slot.deinit` is symmetric with the MLX path.
         const slot_kv_layers: u32 = if (is_embedded) 0 else config.num_hidden_layers;
         var cache = try KVCache.initWithConfig(allocator, slot_kv_layers, kv_quant_config);
+        cache.split_prefix_enabled = !is_embedded and config.indexer_budget > 0;
         errdefer cache.deinit();
 
         // Per-slot SSM cache. Mirror the same predicate `Transformer.init`
@@ -359,6 +361,7 @@ pub const Slot = struct {
             .pld_draft_len = params.pld_draft_len,
             .pld_key_len = params.pld_key_len,
             .kv_attn_fused = params.kv_attn_fused,
+            .kv_attn_verify_fused = params.kv_attn_verify_fused,
             .cached_tokens = params.cached_tokens,
             .logprobs_n = params.logprobs_n,
             .state = .pending_prefill,
@@ -409,6 +412,7 @@ pub const Slot = struct {
             .mrope_delta = slot.mrope_delta,
             .capture_hidden = null,
             .kv_attn_fused = params.kv_attn_fused,
+            .kv_attn_verify_fused = params.kv_attn_verify_fused,
             .ablation = params.ablation,
             .adapter_id = params.adapter_id,
         };

@@ -84,6 +84,7 @@ pub const Trunk = struct {
     compiled_hc_write: ?mlx.mlx_closure = null,
     compiled_ple_gvn: ?mlx.mlx_closure = null,
     compiled_ple_tail: ?mlx.mlx_closure = null,
+    compiled_moe_shared_tail: ?mlx.mlx_closure = null,
     gdn_ones_w: ?mlx.mlx_array = null,
     gdn_q_scale: ?mlx.mlx_array = null,
     gdn_k_scale: ?mlx.mlx_array = null,
@@ -93,6 +94,7 @@ pub const Trunk = struct {
     bits_cache: BitsCache = .{},
     /// Decode-only int8/nvfp4 copies of dense attention projections, by the weight's pointer (null = ineligible).
     attn_dq: std.AutoHashMapUnmanaged(usize, ?AttnDqCopy) = .empty,
+    w8a8: @import("w8a8.zig").Bank = .{},
     qk_angle_cache: [2]QkAngleSlot = .{ .{}, .{} },
     /// The round-cost tracer's per-forward arm bits.
     cost_trace_active: bool = false,
@@ -191,7 +193,6 @@ pub const Trunk = struct {
     pub const advancePlePrev = @import("ple.zig").advancePlePrev;
     pub const pleAdvanceSerial = @import("ple.zig").pleAdvanceSerial;
     pub const pleClaimSpecCapture = @import("ple.zig").pleClaimSpecCapture;
-    pub const pleDeferrable = @import("ple.zig").pleDeferrable;
     pub const pleEmbedding = @import("ple.zig").pleEmbedding;
     pub const pleEmbeddingGpu = @import("ple.zig").pleEmbeddingGpu;
     pub const pleEvalIds = @import("ple.zig").pleEvalIds;
@@ -231,7 +232,6 @@ pub const Trunk = struct {
     // trunk/linear.zig
     pub const qmatmul = @import("trunk/linear.zig").qmatmul;
     pub const lmHeadProject = @import("trunk/linear.zig").lmHeadProject;
-    pub const quantParamsFor = @import("trunk/linear.zig").quantParamsFor;
     pub const quantParamsHinted = @import("trunk/linear.zig").quantParamsHinted;
     pub const mtpProjectionRows = @import("trunk/linear.zig").mtpProjectionRows;
     pub const verifyFeatureEnabled = @import("trunk/linear.zig").verifyFeatureEnabled;
@@ -382,9 +382,10 @@ pub const Trunk = struct {
     }
 
     pub fn deinit(self: *Trunk) void {
+        self.w8a8.deinit(self.allocator);
         if (self.verify_joined_logits.ctx != null) _ = mlx.mlx_array_free(self.verify_joined_logits);
         lane_qmm.release(@intFromPtr(self));
-        inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail }) |c| {
+        inline for (.{ self.compiled_moe_routing, self.compiled_gdn_gate, self.compiled_hc_silu, self.compiled_hc_mix, self.compiled_hc_inj, self.compiled_hc_write, self.compiled_ple_gvn, self.compiled_ple_tail, self.compiled_moe_shared_tail }) |c| {
             if (c) |cl| _ = mlx.mlx_closure_free(cl);
         }
         inline for (.{ self.gdn_ones_w, self.gdn_q_scale, self.gdn_k_scale, self.gdn_eps, self.rope_freqs_yarn, self.yarn_mscale }) |a| {

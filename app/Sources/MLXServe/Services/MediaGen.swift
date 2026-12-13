@@ -159,6 +159,7 @@ enum FluxVariant: String, Hashable, Codable {
                           // real CFG (guidance_scale + negative prompt) over 30-50 steps instead
                           // of the 4-step guidance-baked-in distilled schedule.
     case krea2Turbo       // Krea-2-Turbo single-stream MMDiT — served by the krea image backend
+    case krea2Raw         // Krea 2 Raw — Turbo's undistilled base, same backend: real CFG over ~52 steps
     case mageFlowTurbo    // Microsoft Mage-Flow-Turbo double-stream flow DiT — served by the mage_flow backend
     case mageFlowEditTurbo // Microsoft Mage-Flow-Edit-Turbo — same arch, edit-trained; multi-reference in-context editor
     case qwenImage21      // Qwen-Image-2.1 block-causal DiT — served by the qwen_image backend; undistilled (40 steps, optional real CFG)
@@ -340,6 +341,30 @@ struct ImageModelPreset: Identifiable, Hashable {
         ],
         defaultQuality: .good,
         description: "A larger, high-fidelity image model tuned for photorealistic results in just a few steps — best when quality matters more than download size."
+    )
+
+    /// Krea 2 Raw — the undistilled base Turbo was distilled from, on the same backend
+    /// (config `krea2_raw`): real classifier-free guidance (`supportsGuidance`, the
+    /// server's 4.5 = Krea's own cfg 3.5) over Krea's 52 steps. No mlx-serve pack is
+    /// published, so it is not in `all`: a Raw pack on disk rides it as a custom model.
+    static let krea2Raw = ImageModelPreset(
+        id: "krea/krea-2-raw",
+        name: "Krea 2 Raw (~36 GB)",
+        variant: .krea2Raw,
+        configName: "krea2_raw",
+        repo: "krea/Krea-2-Raw",
+        approxDownloadGB: 36,
+        approxRAMGB: 40,
+        resolutions: kreaResolutions,
+        defaultResolution: kreaResolutions[0],
+        qualityProfiles: [
+            .fast:         .init(steps: 28),
+            .good:         .init(steps: 52),
+            .quality:      .init(steps: 64),
+            .superQuality: .init(steps: 80),
+        ],
+        defaultQuality: .good,
+        description: "Krea 2's undistilled base — more varied than Turbo, with real guidance and negative prompts, at many more steps."
     )
 
     /// Mage-Flow is genuinely native-resolution: the model card claims 512-2048
@@ -1750,6 +1775,9 @@ enum MusicEngineFamily {
     case minimaxMusic3
     case yue2
     case heartmula
+    /// ACE Music's ACE-Music-V1-Flash: a looped LM plans the song (tempo, key,
+    /// meter, length) and writes music codes, a DiT renders them.
+    case acemusic
 }
 
 /// Whether YuE2 plans an ABC score before it sings (server `cot`). Raw values
@@ -1807,7 +1835,7 @@ struct MusicModelPreset: Identifiable, Hashable {
     /// timesignature/vocal_language — ACE-Step conditioning fields MiniMax's
     /// card documents no equivalent for, so the server still names each a 400
     /// on Music 3 and the pane hides them there.
-    var supportsMusicalMeta: Bool { family == .acestep }
+    var supportsMusicalMeta: Bool { family == .acestep || family == .acemusic }
 
     /// Tempo and key, which BOTH engines support — they are conditioning
     /// fields on ACE-Step and caption text on Music 3 (Global Metadata on
@@ -1819,14 +1847,18 @@ struct MusicModelPreset: Identifiable, Hashable {
     var supportsTempoAndKey: Bool { family != .yue2 && family != .heartmula }
     /// Music 3 and YuE2 are lyric-conditioned; the server 400s empty lyrics.
     /// ACE-Step defaults empty lyrics to "[Instrumental]".
-    var requiresLyrics: Bool { family != .acestep }
+    var requiresLyrics: Bool { family != .acestep && family != .acemusic }
     /// A wordless track: ACE-Step marks it, Music 3 asks in text. YuE2 and
     /// HeartMuLa have no such mode, and the server names `instrumental` a 400.
     var supportsInstrumental: Bool { family != .yue2 && family != .heartmula }
     /// Server-valid duration bounds (ACE [10,600]; Music 3 [1,360], floored
     /// at 5 for a usable slider).
     var durationRange: ClosedRange<Double> {
-        family == .acestep ? 10...600 : 5...360
+        switch family {
+        case .acestep: return 10...600
+        case .acemusic: return 5...600
+        default: return 5...360
+        }
     }
 
     /// Music 3 takes `steps` in [4,100] — the flow-match refinement passes.
@@ -1836,7 +1868,10 @@ struct MusicModelPreset: Identifiable, Hashable {
     var supportsSteps: Bool { family != .acestep }
     /// YuE2 ends its own song (an end token after the last lyric); its duration is only a cap, so
     /// the pane can leave the cap off. ACE-Step and Music 3 make exactly the length asked.
-    var supportsAutoLength: Bool { family == .yue2 || family == .heartmula }
+    var supportsAutoLength: Bool { family == .yue2 || family == .heartmula || family == .acemusic }
+    /// YuE2 and HeartMuLa end the song on their own, so a set length is only a
+    /// cap and gets grace. ACE-Music writes the length it is given into its plan.
+    var endsOwnSong: Bool { family == .yue2 || family == .heartmula }
     /// HeartMuLa's sampler knobs (server `cfg_scale`, `temperature`, `top_k`); nil values are the
     /// server's defaults (3.0, 1.0, 50) and are omitted.
     var supportsSampling: Bool { family == .heartmula }
@@ -1847,6 +1882,7 @@ struct MusicModelPreset: Identifiable, Hashable {
         switch family {
         case .yue2: return 1...100
         case .heartmula: return 4...50
+        case .acemusic: return 1...100
         default: return 4...100
         }
     }
@@ -1937,8 +1973,22 @@ struct MusicModelPreset: Identifiable, Hashable {
         description: "Full songs with sung lyrics in almost any language, from comma-separated style tags, in 48 kHz stereo. Apache-2.0."
     )
 
+    /// ACE-Music-V1-Flash by ACE Music (https://acemusic.ai), loaded from
+    /// ACE Music's own repo as published: the LM is quantized to 4-bit at load.
+    static let aceMusicV1Flash = MusicModelPreset(
+        id: "ace-music-v1-flash",
+        name: "ACE-Music V1 Flash",
+        repo: "ACE-Music/ACE-Music-V1-Flash",
+        family: .acemusic,
+        approxRAMGB: 15,
+        approxDownloadGB: 13.6,
+        fixedSteps: 15,
+        supportsLyrics: true,
+        description: "ACE Music's song model (acemusic.ai): it plans tempo, key and length from your prompt, then sings or plays songs up to 10 minutes in 48 kHz stereo."
+    )
+
     /// Catalog, best-first per family.
-    static let all: [MusicModelPreset] = [.acestepXLTurbo8bit, .acestepXLTurbo4bit, .miniMaxMusic3_8bit, .yue2_3B_8bit, .heartMuLa3B_8bit]
+    static let all: [MusicModelPreset] = [.acestepXLTurbo8bit, .acestepXLTurbo4bit, .miniMaxMusic3_8bit, .yue2_3B_8bit, .heartMuLa3B_8bit, .aceMusicV1Flash]
 }
 
 /// Text-to-audio checkpoints (Stable Audio 3), served on
@@ -2119,7 +2169,7 @@ struct MusicPrompt: Codable, Equatable, Identifiable {
     /// stated, and a one-liner leaves every one of those to the model.
     static func builtinStyles(for family: MusicEngineFamily) -> [MusicPrompt] {
         switch family {
-        case .acestep: return builtinStyles
+        case .acestep, .acemusic: return builtinStyles
         case .minimaxMusic3: return music3Styles
         case .yue2: return yue2Styles
         case .heartmula: return heartmulaStyles
@@ -2537,6 +2587,9 @@ struct ImageGenRequest {
     /// What to steer AWAY from — only meaningful alongside `guidanceScale`
     /// != 1.0. Empty = the server's own unconditioning (empty-string prompt).
     var negativePrompt: String = ""
+    /// Per-step latent previews (`preview`). Off by default so clients that never
+    /// opt in pay no per-step x0 solve or host copy.
+    var livePreview: Bool = false
 }
 
 extension ImageModelPreset {
@@ -2546,7 +2599,7 @@ extension ImageModelPreset {
     /// gen.zig `condWeightCount` == 0, so the rebalance UI hides).
     var condWeightCount: Int {
         switch variant {
-        case .krea2Turbo: return 12
+        case .krea2Turbo, .krea2Raw: return 12
         case .mageFlowTurbo, .mageFlowEditTurbo, .qwenImage21, .qwenImage21Turbo, .mossImage, .minimaxH3Image, .mingImage: return 0
         default: return 3
         }
@@ -2559,7 +2612,7 @@ extension ImageModelPreset {
         switch variant {
         // `clampKreaDim` — VAE ×8 + DiT patch ×2. Mage-Flow is native-resolution
         // with a ×16 VAE downsample and shares the same clamp server-side.
-        case .krea2Turbo, .mageFlowTurbo, .mageFlowEditTurbo, .qwenImage21, .qwenImage21Turbo, .mossImage:
+        case .krea2Turbo, .krea2Raw, .mageFlowTurbo, .mageFlowEditTurbo, .qwenImage21, .qwenImage21Turbo, .mossImage:
             return ResolutionGrid(alignment: 16, minDim: 256, maxDim: 2048)
         // `clampFluxDim` — klein's /32 crop granularity, 1536 covering the
         // widest preset edge.
@@ -2583,7 +2636,7 @@ extension ImageModelPreset {
         case .flux2Klein4B, .flux2Klein9B, .flux2Klein9BBase, .mageFlowEditTurbo, .qwenImage21, .qwenImage21Turbo,
              .minimaxH3Image, .mingImage:
             return true
-        case .krea2Turbo, .mageFlowTurbo, .mossImage:
+        case .krea2Turbo, .krea2Raw, .mageFlowTurbo, .mossImage:
             return false
         }
     }
@@ -2608,12 +2661,18 @@ extension ImageModelPreset {
     /// Qwen-Image-2.1 is undistilled too: 1.0 (its recommended default) runs
     /// one forward per step, anything else two.
     var supportsGuidance: Bool {
-        variant == .flux2Klein9BBase || variant == .qwenImage21 || variant == .mossImage
+        variant == .flux2Klein9BBase || variant == .qwenImage21 || variant == .mossImage || variant == .krea2Raw
     }
 
     /// The server's `guidance_scale` when the request omits it
-    /// (`gen.ImageEngine.defaultGuidance`): MOSS-Image's authors run CFG 3.
-    var defaultGuidance: Double { variant == .mossImage ? 3.0 : 1.0 }
+    /// (`gen.ImageEngine.defaultGuidance`): MOSS-Image's authors run CFG 3, Krea 2 Raw Krea's cfg 3.5 (4.5 here).
+    var defaultGuidance: Double {
+        switch variant {
+        case .mossImage: return 3.0
+        case .krea2Raw: return 4.5
+        default: return 1.0
+        }
+    }
 
     /// The negative tags MOSS-Image's guide recommends; the pane pre-fills them
     /// and chat generations send them.
@@ -2659,8 +2718,19 @@ extension ImageModelPreset {
     /// `steps` field would be a control that does nothing.
     var stepsSetByCheckpoint: Bool { variant == .qwenImage21Turbo || variant == .minimaxH3Image }
 
+    /// The Steps control's top: Krea 2 Raw's own tiers run past 50 (the server takes up to 100).
+    var maxSteps: Int { variant == .krea2Raw ? 100 : 50 }
+
     /// An edit is sized from the picture (Ming-Image: its aspect at about 1 MP); the server refuses a `size`.
     var editSizedBySource: Bool { variant == .mingImage }
+
+    /// Per-step Latent2RGB previews during sampling (all families except Mage-Flow).
+    var supportsLivePreview: Bool {
+        switch variant {
+        case .mageFlowTurbo, .mageFlowEditTurbo: return false
+        default: return true
+        }
+    }
 
     /// The fixed step count for a distilled preset (its `.good` profile).
     var fixedSteps: Int { settings(.good).steps }

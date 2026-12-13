@@ -39,6 +39,7 @@ enum CustomMediaModels {
         if arch.hasPrefix("flux2") {
             return arch.contains("9b") ? .flux2Klein9B_Q4 : .flux2Klein4B_Q4
         }
+        if arch == "krea2_raw" { return .krea2Raw }
         if arch.hasPrefix("krea") { return .krea2Turbo }
         if arch.hasPrefix("mage_flow") || arch == "mageflow" {
             return isEditDir(id) ? .mageFlowEditTurbo : .mageFlowTurbo
@@ -75,6 +76,7 @@ enum CustomMediaModels {
     private static func musicFamily(arch: String) -> MusicModelPreset? {
         switch arch {
         case "acestep": return .acestepXLTurbo8bit
+        case "acemusic": return .aceMusicV1Flash
         case "minimax_music3": return .miniMaxMusic3_8bit
         case "yue2": return .yue2_3B_8bit
         case "heartmula": return .heartMuLa3B_8bit

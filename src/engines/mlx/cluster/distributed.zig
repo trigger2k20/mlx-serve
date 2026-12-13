@@ -44,8 +44,9 @@ pub const max_ranks = 8;
 
 /// How this process joins the group. Each rank names only its OWN RDMA devices: in a pair the
 /// one `rdma_enX` whose port faces the peer, past a pair a comma list with the port facing each
-/// rank in rank order (its own entry `-` or empty). JACCL reads only its own row of the device
-/// matrix but validates the whole square, so the other rows repeat names.
+/// rank in rank order (its own entry `-` or empty). Ports joined by `+` are several cables to one
+/// Mac. JACCL reads only its own row of the device matrix but validates the whole square, so the
+/// other rows repeat names.
 pub const Config = struct {
     rank: u32,
     size: u32 = 2,
@@ -60,8 +61,9 @@ fn deviceList(cfg: Config, out: *[max_ranks][]const u8) ![]const []const u8 {
     if (cfg.size < 2 or cfg.size > max_ranks or cfg.rank >= cfg.size) return error.DistDeviceList;
     if (std.mem.indexOfScalar(u8, cfg.device, ',') == null) {
         // One port faces one peer only.
-        if (cfg.size != 2 or cfg.device.len == 0) return error.DistDeviceList;
-        for (out[0..2]) |*d| d.* = cfg.device;
+        const one = std.mem.trim(u8, cfg.device, " ");
+        if (cfg.size != 2 or one.len == 0 or std.mem.eql(u8, one, "-")) return error.DistDeviceList;
+        for (out[0..2]) |*d| d.* = one;
         out[cfg.rank] = "-";
         return out[0..2];
     }
@@ -83,6 +85,25 @@ fn deviceList(cfg: Config, out: *[max_ranks][]const u8) ![]const []const u8 {
 pub fn deviceMatrixJson(cfg: Config, out: []u8) ![]const u8 {
     var lb: [max_ranks][]const u8 = undefined;
     const list = try deviceList(cfg, &lb);
+    // A port is one end of one cable, so it is named once. JACCL uses the smallest cable count in the file, so every
+    // peer has the same number of cables.
+    var ports: [64][]const u8 = undefined;
+    var n: usize = 0;
+    var wires: ?usize = null;
+    for (list, 0..) |d, k| {
+        if (k == cfg.rank) continue;
+        var it = std.mem.splitScalar(u8, d, '+');
+        var c: usize = 0;
+        while (it.next()) |raw| : (c += 1) {
+            const port = std.mem.trim(u8, raw, " ");
+            if (port.len == 0 or std.mem.eql(u8, port, "-") or n == ports.len) return error.DistDeviceList;
+            for (ports[0..n]) |q| if (std.mem.eql(u8, port, q)) return error.DistDeviceList;
+            ports[n] = port;
+            n += 1;
+        }
+        if ((wires orelse c) != c) return error.DistDeviceList;
+        wires = c;
+    }
     var w: std.Io.Writer = .fixed(out);
     try w.writeByte('[');
     for (0..cfg.size) |r| {
@@ -90,12 +111,26 @@ pub fn deviceMatrixJson(cfg: Config, out: []u8) ![]const u8 {
         try w.writeByte('[');
         for (0..cfg.size) |c| {
             if (c != 0) try w.writeByte(',');
-            if (r == c) try w.writeAll("null") else try w.print("\"{s}\"", .{list[if (c == cfg.rank) r else c]});
+            if (r == c) try w.writeAll("null") else try writeWires(&w, list[if (c == cfg.rank) r else c]);
         }
         try w.writeByte(']');
     }
     try w.writeByte(']');
     return w.buffered();
+}
+
+/// One peer's entry: a port, or ports joined by `+` for several cables to that peer, written as a list. JACCL splits
+/// a large message across them. Port k on each Mac is one end of cable k, so every Mac lists them in cable order.
+fn writeWires(w: *std.Io.Writer, entry: []const u8) !void {
+    if (std.mem.indexOfScalar(u8, entry, '+') == null) return w.print("\"{s}\"", .{entry});
+    try w.writeByte('[');
+    var it = std.mem.splitScalar(u8, entry, '+');
+    var k: usize = 0;
+    while (it.next()) |port| : (k += 1) {
+        if (k != 0) try w.writeByte(',');
+        try w.print("\"{s}\"", .{std.mem.trim(u8, port, " ")});
+    }
+    try w.writeByte(']');
 }
 
 /// The coordinator address JACCL uses on this rank: past a pair rank 0 listens on every address, since each
@@ -136,7 +171,7 @@ pub const Link = struct {
         const path = try std.fmt.bufPrintSentinel(&path_buf, "/tmp/mlx-serve-jaccl-{d}.json", .{std.c.getpid()}, 0);
         var json_buf: [1024]u8 = undefined;
         const json = deviceMatrixJson(cfg, &json_buf) catch |err| {
-            log.err("[dist] the device needs one RDMA port per rank in rank order, this rank's own `-` ({d} ranks, rank {d}): got \"{s}\"\n", .{ cfg.size, cfg.rank, cfg.device });
+            log.err("[dist] the device needs one RDMA port per rank in rank order, this rank's own `-`, or ports joined by `+` for several cables to one Mac, the same number for every peer and each port named once ({d} ranks, rank {d}): got \"{s}\"\n", .{ cfg.size, cfg.rank, cfg.device });
             return err;
         };
         {
@@ -320,7 +355,11 @@ const Bell = struct {
 
     /// A worker's bell: connected, then its rank.
     fn connect(coord: Coordinator, rank: u32) Bell {
-        const fd = lan.connectTimeout(coord.ip4, coord.port +% 1, 3000) catch return .{};
+        const fd = lan.connectTimeout(coord.ip4, coord.port +% 1, 3000) catch |err| {
+            // macOS drops a worker's packets to rank 0 while mlx-serve lacks Local Network access.
+            if (err == error.HostUnreachable) log.warn("[dist] worker: no route to the host at {d}.{d}.{d}.{d}; on macOS allow mlx-serve under Privacy & Security > Local Network, and start the worker from launchd or the app rather than an ssh shell\n", .{ coord.ip4[0], coord.ip4[1], coord.ip4[2], coord.ip4[3] });
+            return .{};
+        };
         const b: Bell = .{ .fd = noDelay(fd) };
         b.writeAll(&[_]u8{@intCast(rank)}) catch {
             _ = std.c.close(fd);
@@ -332,6 +371,14 @@ const Bell = struct {
     fn noDelay(fd: std.c.fd_t) std.c.fd_t {
         const one: c_int = 1;
         _ = std.c.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &one, @sizeOf(c_int));
+        // An idle bell is read only by its watcher or `wait`: without probes a peer that vanished (a dropped link, the
+        // worker's macOS dropping its traffic) leaves it half-open until a request rings it. Probes end it in ~60 s.
+        if (comptime builtin.os.tag == .macos) {
+            const T = std.posix.TCP;
+            _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE, &one, @sizeOf(c_int));
+            for ([_][2]c_int{ .{ T.KEEPALIVE, 30 }, .{ T.KEEPINTVL, 10 }, .{ T.KEEPCNT, 3 } }) |o|
+                _ = std.c.setsockopt(fd, std.posix.IPPROTO.TCP, @intCast(o[0]), &o[1], @sizeOf(c_int));
+        }
         return fd;
     }
 
@@ -382,6 +429,25 @@ const Bell = struct {
             if (n == 1) return x[0];
             if (n < 0 and std.c._errno().* == @backingInt(std.c.E.INTR)) continue;
             return error.DistPeerGone;
+        }
+    }
+
+    /// Blocks until the peer is gone (closed or errored: true) or this side closed the fd (false). It only peeks, so
+    /// the rings stay for `wait`.
+    fn untilGone(b: Bell) bool {
+        var fds = [_]std.posix.pollfd{.{ .fd = b.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        while (true) {
+            _ = std.posix.poll(&fds, -1) catch return false;
+            if (fds[0].revents & std.posix.POLL.NVAL != 0) return false;
+            var x: [1]u8 = undefined;
+            const n = std.c.recv(b.fd, &x, 1, std.c.MSG.PEEK);
+            if (n < 0) switch (std.c._errno().*) {
+                @backingInt(std.c.E.INTR) => continue,
+                @backingInt(std.c.E.BADF), @backingInt(std.c.E.NOTSOCK) => return false,
+                else => return true,
+            };
+            if (n == 0) return true;
+            crt.sleepMs(20); // a ring the inference thread has yet to read
         }
     }
 };
@@ -492,7 +558,7 @@ fn parseCoordinator(text: []const u8) !Coordinator {
 // ── Wire protocol: fixed int32[8] control messages, then any payload tensor ──
 
 pub const MAGIC = wire.MAGIC;
-const VERSION: i32 = 6;
+const VERSION: i32 = 7;
 pub const Msg = wire.Msg;
 const OP_FORWARD: i32 = 1;
 pub const OP_STOP = wire.OP_STOP;
@@ -637,6 +703,8 @@ const Plan = struct {
     head8: bool = false,
     /// DeepSeek-V4.1 tensor: every rank holds its slice of the DSpark stages and drafts (`Shard.stages`).
     stages: bool = false,
+    /// DeepSeek-V4.1 tensor: the most rows a rank's fused mxfp4 MoE takes (`InitOpts.tp_moe_rows`), rank 0's cap.
+    moe_rows: u8 = 0,
 
     fn msg(p: Plan, name_len: usize) Msg {
         return .{ MAGIC, @backingInt(p.mode), @intCast(p.span.start), @intCast(p.span.end), @intCast(p.span.total), @intCast(name_len), p.hidden, p.experts };
@@ -651,7 +719,24 @@ const Plan = struct {
     fn sendOne(p: Plan, link: *const Link, dst: u32, name: []const u8, id: u64) !void {
         try sendMsg(link, p.msg(name.len), dst);
         try sendBytes(link, name, dst);
-        try sendMsg(link, .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), 0, 0 }, dst);
+        try sendMsg(link, p.idMsg(id), dst);
+    }
+
+    /// The plan's second message: the model's identity, then rank 0's choices for the group.
+    fn idMsg(p: Plan, id: u64) Msg {
+        return .{ MAGIC, @bitCast(@as(u32, @truncate(id))), @bitCast(@as(u32, @truncate(id >> 32))), @intFromBool(p.stages), p.sum, @intFromBool(p.head8), p.moe_rows, 0 };
+    }
+
+    /// `idMsg` read back into `p`: the identity it names. A cap past this build's fused MoE is refused.
+    fn takeIdMsg(p: *Plan, idm: Msg) !u64 {
+        if (idm[0] != MAGIC) return error.DistProtocolMismatch;
+        if (idm[4] < 0 or idm[4] >= std.enums.values(dsv41_mod.TpSumMode).len) return error.DistBadMessage;
+        if (idm[6] < 0 or idm[6] > dsv41_mod.tp_moe_cap) return error.DistBadMessage;
+        p.stages = idm[3] != 0;
+        p.sum = @intCast(idm[4]);
+        p.head8 = idm[5] != 0;
+        p.moe_rows = @intCast(idm[6]);
+        return @as(u64, @as(u32, @bitCast(idm[1]))) | @as(u64, @as(u32, @bitCast(idm[2]))) << 32;
     }
 
     /// Sends the plan for `model_dir` to every worker, each its whole plan before the next; returns that copy's
@@ -1513,6 +1598,12 @@ fn plan(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8
     self.planned = true;
 }
 
+/// DeepSeek-V4.1 tensor: what rank 0 tells every worker, its choices for the group as its own load makes them.
+fn dsv41TensorPlan(config: *const model_mod.ModelConfig, stages: bool) !Plan {
+    const n = config.num_hidden_layers;
+    return .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted(), .moe_rows = @intCast(dsv41_mod.tpMoeRowsWanted()) };
+}
+
 /// DeepSeek-V4.1: the worker takes a run of layers its share of the memory holds, cut where
 /// no layer reads another Mac's state (`deepseek_v41.pairRange`); the stream and mix cross twice.
 fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []const u8) !void {
@@ -1523,7 +1614,7 @@ fn planDsv41(self: *Peer, config: *const model_mod.ModelConfig, model_dir: []con
             const stages = dsv41DraftShard(cluster().group.?.io, config, model_dir);
             self.shard = .{ .rank = 0, .size = self.link.size, .stages = stages };
             log.info("[dist] tensor: every expert and attention head of {s} split across {d} Macs; DSpark {s}\n", .{ std.fs.path.basename(self.model), self.link.size, if (stages) "drafts on every rank" else "is off (turned off, or the pack ships no stages)" });
-            const pl: Plan = .{ .mode = .tensor, .span = .{ .start = 0, .end = n, .total = n }, .hidden = @intCast(config.hidden_size), .experts = @intCast(config.num_experts), .stages = stages, .sum = @intFromEnum(try dsv41_mod.tpSumWanted()), .head8 = dsv41_mod.head8Wanted() };
+            const pl = try dsv41TensorPlan(config, stages);
             self.plan_id = try pl.send(&self.link, model_dir);
             self.planned = true;
             cluster().tp_link = &self.link;
@@ -1822,6 +1913,11 @@ fn noteRoundTrip(us: i64) void {
     cluster().timing = .{};
 }
 
+/// What a worker loads DeepSeek-V4.1 with: its part (`config`), and rank 0's choices for the group from its plan.
+fn dsv41WorkerOpts(config: *const model_mod.ModelConfig, pl: Plan, dir: []const u8) dsv41_mod.InitOpts {
+    return .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @enumFromInt(pl.sum), .head_8bit = pl.head8, .tp_moe_rows = pl.moe_rows, .pack_dir = if (pl.mode == .tensor) dir else null };
+}
+
 /// Worker, DeepSeek-V4.1: its run of layers (`pl.span`) and one step per OP_DSV41, or the whole model on its half of
 /// every expert and attention head and one step per OP_DSV41_TP, until rank 0 stops it.
 fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: []const u8, config: *model_mod.ModelConfig, pl: Plan) !bool {
@@ -1840,7 +1936,7 @@ fn serveDsv41(io: std.Io, allocator: std.mem.Allocator, link: *const Link, dir: 
     };
     defer w.deinit();
     const binding = config.plugin orelse return error.NotPluginServed;
-    const m = dsv41_mod.init(allocator, @import("../../../plugins/deepseek_v41/config.zig").of(&binding.parsed), &w, mlx.gpuStream(), .{ .pair = config.dist_dsv41, .tp = config.dist_shard, .dspark = pl.stages, .draft_shard = pl.stages, .tp_sum = @enumFromInt(pl.sum), .head_8bit = pl.head8, .pack_dir = if (pl.mode == .tensor) dir else null }) catch |err| {
+    const m = dsv41_mod.init(allocator, @import("../../../plugins/deepseek_v41/config.zig").of(&binding.parsed), &w, mlx.gpuStream(), dsv41WorkerOpts(config, pl, dir)) catch |err| {
         log.err("[dist] worker load failed: {s}\n", .{@errorName(err)});
         sendMsg(link, .{ MAGIC, LOAD_FAILED, 0, 0, 0, 0, 0, 0 }, 0) catch {};
         return err;
@@ -2040,7 +2136,7 @@ fn checkHost(cfg: Config, mode: Mode) !void {
     }
     var buf: [1024]u8 = undefined;
     _ = deviceMatrixJson(cfg, &buf) catch |err| {
-        log.err("[dist] --dist-device needs the port facing each of the {d} ranks in rank order, this Mac's own `-`: got \"{s}\"\n", .{ cfg.size, cfg.device });
+        log.err("[dist] --dist-device needs the port facing each of the {d} ranks in rank order, this Mac's own `-`, or ports joined by `+` for several cables to one Mac, the same number for every peer and each port named once: got \"{s}\"\n", .{ cfg.size, cfg.device });
         return err;
     };
 }
@@ -2246,8 +2342,8 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
         while (true) _ = try link.bells[0].wait();
     }
     log.info("[dist] worker: joined, waiting for the host to load a model\n", .{});
-    // Past a pair a worker can wait in a sum on a rank that died, where no bell reaches it: it leaves with rank 0.
-    if (link.size > 2) if (std.Thread.spawn(.{ .stack_size = 1 << 16 }, watchHost, .{link.bells[0]})) |t| t.detach() else |_| {};
+    // A worker can wait inside JACCL on a host that died, where no bell reaches it: it leaves with rank 0.
+    if (std.Thread.spawn(.{ .stack_size = 1 << 16 }, watchHost, .{link.bells[0]})) |t| t.detach() else |_| {}
     // The host rings when it reads the hello, which it does when it first loads the model.
     _ = try link.bells[0].wait();
     try sendMsg(&link, Hello.here(short.len).msg(), 0);
@@ -2259,24 +2355,10 @@ pub fn cmdWorker(io: std.Io, allocator: std.mem.Allocator, args: []const []const
     }
 }
 
-/// A worker past a pair: exits when rank 0's bell closes, even while the inference thread waits inside a sum. It only
-/// peeks, so the rings stay for `Bell.wait`.
+/// A worker: exits when rank 0's bell closes, even while the inference thread waits inside JACCL (a sum past a pair, a
+/// pair's send or receive after a half-open bell).
 fn watchHost(b: Bell) void {
-    var fds = [_]std.posix.pollfd{.{ .fd = b.fd, .events = std.posix.POLL.IN, .revents = 0 }};
-    while (true) {
-        _ = std.posix.poll(&fds, -1) catch return;
-        // The worker closed the bell itself (a clean stop): nothing to watch.
-        if (fds[0].revents & std.posix.POLL.NVAL != 0) return;
-        var x: [1]u8 = undefined;
-        const n = std.c.recv(b.fd, &x, 1, std.c.MSG.PEEK);
-        if (n < 0) switch (std.c._errno().*) {
-            @backingInt(std.c.E.INTR) => continue,
-            @backingInt(std.c.E.BADF), @backingInt(std.c.E.NOTSOCK) => return,
-            else => break,
-        };
-        if (n == 0) break;
-        crt.sleepMs(20); // a ring the inference thread has yet to read
-    }
+    if (!b.untilGone()) return;
     // Rank 0 exits right behind its stop message, which this worker's loop may not have read yet.
     var waited: u32 = 0;
     while (waited < 2000 and !cluster().stopping.load(.acquire)) : (waited += 20) crt.sleepMs(20);
@@ -2294,13 +2376,7 @@ fn servePlan(io: std.Io, allocator: std.mem.Allocator, link: *const Link, roots:
     if (name_len == 0 or name_len > name_buf.len) return error.DistBadMessage;
     try recvBytes(link, name_buf[0..name_len], 0);
     const name = name_buf[0..name_len];
-    const idm = try recvMsg(link, 0);
-    if (idm[0] != MAGIC) return error.DistProtocolMismatch;
-    const id = @as(u64, @as(u32, @bitCast(idm[1]))) | @as(u64, @as(u32, @bitCast(idm[2]))) << 32;
-    pl.stages = idm[3] != 0;
-    if (idm[4] < 0 or idm[4] >= std.enums.values(dsv41_mod.TpSumMode).len) return error.DistBadMessage;
-    pl.sum = @intCast(idm[4]);
-    pl.head8 = idm[5] != 0;
+    const id = try pl.takeIdMsg(try recvMsg(link, 0));
     switch (pl.mode) {
         .pipeline => log.info("[dist] worker: {s} layers {d}..{d} of {d} (pipeline)\n", .{ name, pl.span.start, pl.span.end, pl.span.total }),
         .tensor => log.info("[dist] worker rank {d}: {s}, 1/{d} of every expert (tensor)\n", .{ link.rank, name, link.size }),
@@ -3071,6 +3147,7 @@ fn soakRing(io: std.Io, link: *const Link, max_iters: u64, max_secs: u64, s: mlx
 /// `mlx-serve dist-probe --rank R [--size N] --coordinator IP:PORT --device rdma_enX [--ring] [--soak N | --soak-secs S] [--chain]`:
 /// joins the group and measures round trips, N-rank ring hops, ring soak, or all_sum.
 pub fn cmdProbe(io: std.Io, args: []const []const u8) !void {
+    preferFastSynch();
     const probe = try parseProbeArgs(args);
     var link = try Link.open(io, probe.cfg);
     defer link.deinit();
@@ -3222,7 +3299,7 @@ pub fn parseArgs(args: []const []const u8) !Config {
         i += 1;
     }
     if (rank == null or coordinator == null or device == null) {
-        log.err("usage: mlx-serve dist-probe --rank N [--size N] --coordinator IP:PORT --device rdma_enX[,rdma_enY...]\n", .{});
+        log.err("usage: mlx-serve dist-probe --rank N [--size N] --coordinator IP:PORT --device rdma_enX[+rdma_enZ][,rdma_enY...]\n", .{});
         return error.InvalidArgs;
     }
     if (size < 2 or size > max_ranks or rank.? >= size) {
@@ -3245,6 +3322,29 @@ test "deviceMatrixJson: each row names the local device, the diagonal is null" {
     var buf: [256]u8 = undefined;
     const j = try deviceMatrixJson(.{ .rank = 1, .coordinator = "x:1", .device = "rdma_en1" }, &buf);
     try std.testing.expectEqualStrings("[[null,\"rdma_en1\"],[\"rdma_en1\",null]]", j);
+}
+
+test "deviceMatrixJson: ports joined by + are cables to one peer, written as a list" {
+    var buf: [512]u8 = undefined;
+    const j = try deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "rdma_en3+rdma_en4" }, &buf);
+    try std.testing.expectEqualStrings("[[null,[\"rdma_en3\",\"rdma_en4\"]],[[\"rdma_en3\",\"rdma_en4\"],null]]", j);
+    const n = try deviceMatrixJson(.{ .rank = 0, .size = 3, .coordinator = "x:1", .device = "-,a+b,c+d" }, &buf);
+    try std.testing.expectEqualStrings("[[null,[\"a\",\"b\"],[\"c\",\"d\"]],[[\"a\",\"b\"],null,[\"c\",\"d\"]],[[\"c\",\"d\"],[\"a\",\"b\"],null]]", n);
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "rdma_en3+" }, &buf));
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "rdma_en3++rdma_en4" }, &buf));
+    // Spaces around `+` and `,` read the same.
+    const t = try deviceMatrixJson(.{ .rank = 0, .size = 3, .coordinator = "x:1", .device = "-, a + b , c+d" }, &buf);
+    try std.testing.expectEqualStrings("[[null,[\"a\",\"b\"],[\"c\",\"d\"]],[[\"a\",\"b\"],null,[\"c\",\"d\"]],[[\"c\",\"d\"],[\"a\",\"b\"],null]]", t);
+    // Every peer has the same number of cables, a port is named once (to one peer or across peers), and `-` is
+    // never a cable.
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .size = 3, .coordinator = "x:1", .device = "-,a+b,c" }, &buf));
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "rdma_en3+rdma_en3" }, &buf));
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .size = 3, .coordinator = "x:1", .device = "-,a+b,b+c" }, &buf));
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "rdma_en3+-" }, &buf));
+    try std.testing.expectError(error.DistDeviceList, deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = "-" }, &buf));
+    // A pair's single port is trimmed as a list entry is.
+    const one = try deviceMatrixJson(.{ .rank = 0, .coordinator = "x:1", .device = " rdma_en1 " }, &buf);
+    try std.testing.expectEqualStrings("[[null,\"rdma_en1\"],[\"rdma_en1\",null]]", one);
 }
 
 test "dist N-rank: a device list names each peer's port in this rank's row, and every row is a valid mesh" {
@@ -3498,6 +3598,58 @@ test "the bell wakes rank 1 once per ring, says which ring, and reports a host t
     _ = std.c.close(host.fd);
     try std.testing.expectError(error.DistPeerGone, worker.wait());
     _ = std.c.close(worker.fd);
+}
+
+test "the worker's watcher leaves the rings to wait and ends when rank 0's bell closes" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    var sv: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &sv));
+    const host: Bell = .{ .fd = sv[0] };
+    const worker: Bell = .{ .fd = sv[1] };
+    defer _ = std.c.close(worker.fd);
+    try host.ring();
+    const Watch = struct {
+        fn run(b: Bell, gone: *std.atomic.Value(bool)) void {
+            gone.store(b.untilGone(), .release);
+        }
+    };
+    var gone = std.atomic.Value(bool).init(false);
+    const t = try std.Thread.spawn(.{}, Watch.run, .{ worker, &gone });
+    crt.sleepMs(100);
+    var fds = [_]std.posix.pollfd{.{ .fd = worker.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 2000));
+    try std.testing.expectEqual(Bell.msg_byte, try worker.wait());
+    _ = std.c.close(host.fd);
+    t.join();
+    try std.testing.expect(gone.load(.acquire));
+}
+
+test "an idle bell notices a peer that vanished within a minute, on both ends" {
+    if (comptime builtin.os.tag != .macos) return error.SkipZigTest;
+    const coord: Coordinator = .{ .ip4 = .{ 127, 0, 0, 1 }, .port = 39441 };
+    const listener = Bell.listen(coord, 1);
+    try std.testing.expect(listener >= 0);
+    defer _ = std.c.close(listener);
+    const worker = Bell.connect(coord, 1);
+    try std.testing.expect(worker.open());
+    defer _ = std.c.close(worker.fd);
+    const host = Bell.acceptRank(listener, 10_000).?.bell;
+    defer _ = std.c.close(host.fd);
+    for ([_]Bell{ host, worker }) |b| {
+        var v: [4]c_int = .{ 0, 0, 0, 0 };
+        const opts = [_][2]i32{
+            .{ std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE },
+            .{ std.posix.IPPROTO.TCP, std.posix.TCP.KEEPALIVE },
+            .{ std.posix.IPPROTO.TCP, std.posix.TCP.KEEPINTVL },
+            .{ std.posix.IPPROTO.TCP, std.posix.TCP.KEEPCNT },
+        };
+        for (opts, &v) |o, *out| {
+            var len: std.posix.socklen_t = @sizeOf(c_int);
+            try std.testing.expectEqual(@as(c_int, 0), std.c.getsockopt(b.fd, o[0], @intCast(o[1]), out, &len));
+        }
+        try std.testing.expect(v[0] != 0);
+        try std.testing.expect(v[1] + v[2] * v[3] <= 60);
+    }
 }
 
 test "the worker answers whether it has the host's copy of the model when it joins" {
@@ -3760,6 +3912,41 @@ test "dist N-rank: a plan kept past a failed load refuses a load that wants othe
     try samePlannedStages(off, false);
     try std.testing.expectError(error.DistPlanStale, samePlannedStages(off, true));
     try std.testing.expectError(error.DistPlanStale, samePlannedStages(on, false));
+}
+
+test "dist: rank 0's DeepSeek-V4.1 tensor plan carries the fused MoE cap its own load runs, and a worker loads with it" {
+    const t = std.testing;
+    const c: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .hidden_size = 64, .num_experts = 4 };
+    const pl = try dsv41TensorPlan(&c, true);
+    try t.expectEqual(@as(u8, @intCast(dsv41_mod.tpMoeRowsWanted())), pl.moe_rows);
+    const id: u64 = 0x1234_5678_9abc_def0;
+    var got = try Plan.parse(pl.msg(4));
+    try t.expectEqual(id, try got.takeIdMsg(pl.idMsg(id)));
+    try t.expect(got.moe_rows == pl.moe_rows and got.stages and got.sum == pl.sum and got.head8 == pl.head8);
+    try t.expectEqual(@as(usize, pl.moe_rows), dsv41WorkerOpts(&c, got, "/m/V41").tp_moe_rows.?);
+}
+
+test "dist: a worker runs rank 0's fused MoE cap over its own; a cap past its launches and an older peer are refused" {
+    const t = std.testing;
+    const c: model_mod.ModelConfig = .{ .model_type = "deepseek_v41", .num_hidden_layers = 8, .hidden_size = 64, .num_experts = 4 };
+    var pl = try dsv41TensorPlan(&c, false);
+    var got = try Plan.parse(pl.msg(4));
+    // Neither GPU's own cap, a non-NAX one's and a NAX one's: a value fixed or dropped on the way fails on any machine.
+    for ([_]usize{ 6, 8, dsv41_mod.tp_moe_cap }) |rows| {
+        pl.moe_rows = @intCast(rows);
+        _ = try got.takeIdMsg(pl.idMsg(1));
+        try t.expectEqual(rows, dsv41WorkerOpts(&c, got, "/m/V41").tp_moe_rows.?);
+    }
+    var past = pl.idMsg(1);
+    for ([_]i32{ dsv41_mod.tp_moe_cap + 1, -1 }) |rows| {
+        past[6] = rows;
+        try t.expectError(error.DistBadMessage, got.takeIdMsg(past));
+    }
+    try t.expectEqual(@as(u8, dsv41_mod.tp_moe_cap), got.moe_rows);
+    // A version 6 peer fixed its cap at build time.
+    var old = (Hello{ .avail_mib = 1, .total_mib = 2 }).msg();
+    old[1] = 6;
+    try t.expectError(error.DistProtocolMismatch, Hello.parse(old));
 }
 
 test "dist N-rank: past a pair only DeepSeek-V4.1's tensor split forms a group, and only one its heads divide" {
@@ -4059,6 +4246,18 @@ test "dist N-rank: chooseSplits partitions layers contiguously with non-empty sp
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(8, 4, &.{ 100, 100, 100, 100 }, null, &buf));
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(48, 4, &.{ 100, 100, 100, 100 }, 10, &buf));
     try std.testing.expectError(error.DistSplitOffInterval, chooseSplits(48, 4, &.{ 100, 100, 100, 100 }, 40, &buf));
+}
+
+test "dist-probe sets MLX_METAL_FAST_SYNCH=1 unless the user set it" {
+    const ov = env.override(.MLX_METAL_FAST_SYNCH, null);
+    defer ov.restore();
+    // Refused flags end the probe before it opens the link.
+    const bad: []const []const u8 = &.{ "--chain", "--ring", "--rank", "0", "--coordinator", "10.0.0.1:5", "--device", "rdma_en1" };
+    try std.testing.expectError(error.InvalidArgs, cmdProbe(std.testing.io, bad));
+    try std.testing.expectEqualStrings("1", env.span(.MLX_METAL_FAST_SYNCH) orelse "unset");
+    env.set(.MLX_METAL_FAST_SYNCH, "0");
+    try std.testing.expectError(error.InvalidArgs, cmdProbe(std.testing.io, bad));
+    try std.testing.expectEqualStrings("0", env.span(.MLX_METAL_FAST_SYNCH) orelse "unset");
 }
 
 test "dist N-rank: dist-probe ring CLI parsing and plan generation for N = 2..8" {

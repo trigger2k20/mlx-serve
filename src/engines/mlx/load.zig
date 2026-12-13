@@ -23,6 +23,7 @@ const tokenize_cache_mod = @import("../../host/tokenizer/cache.zig");
 const model_registry_mod = @import("../../host/registry/registry.zig");
 const log = @import("../../sdk/util/log.zig");
 const io_util = @import("../../sdk/util/io_util.zig");
+const json_text = @import("../../sdk/util/json_text.zig");
 const status = @import("../../host/status.zig");
 const Transformer = transformer_mod.Transformer;
 const plugin_driver = @import("plugin/driver.zig");
@@ -42,7 +43,6 @@ const engines_served = @import("../../host/engines/served.zig");
 const engines_load = @import("runtime/engine_load.zig");
 const publishHotCacheResidency = @import("cache/budget.zig").publishHotCacheResidency;
 const Scheduler = @import("scheduler.zig").Scheduler;
-const logWiredPolicy = @import("runtime/load_requests.zig").logWiredPolicy;
 const makeRoomInRam = @import("runtime/load_requests.zig").makeRoomInRam;
 const doLoadGenOnInferenceThread = @import("runtime/media_load.zig").doLoadGenOnInferenceThread;
 const drafterFor = @import("runtime/cold_load.zig").drafterFor;
@@ -53,6 +53,8 @@ const residentModelDiskBytes = @import("runtime/preflight.zig").residentModelDis
 const residentGateBytes = @import("runtime/preflight.zig").residentGateBytes;
 const committedTextBytes = @import("runtime/preflight.zig").committedTextBytes;
 const availForLoad = @import("runtime/preflight.zig").availForLoad;
+const memInsufficientForLoad = @import("runtime/preflight.zig").memInsufficientForLoad;
+const declineAccel = @import("runtime/preflight.zig").declineAccel;
 const mtpSidecarDiskBytes = @import("runtime/preflight.zig").mtpSidecarDiskBytes;
 const mtpCoarseBytes = @import("runtime/preflight.zig").mtpCoarseBytes;
 const drafterResidentBytes = @import("runtime/preflight.zig").drafterResidentBytes;
@@ -80,7 +82,7 @@ const context_mod = @import("admission/context.zig");
 /// caller decides how to surface (startup → recordLoadError + signal
 /// started; on-demand → req.error_name + done broadcast).
 pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
-    // ── An engine beside MLX: a GGUF on ds4 or llama.cpp (the stub config/tok/chat_config move onto the entry),
+    // ── An engine beside MLX: a GGUF on llama.cpp (the stub config/tok/chat_config move onto the entry),
     //    or an MLX pack on the Neural Engine. `params` is `LoadParams` (startup) or `*LoadRequest` (cold load).
     const Ty = @TypeOf(params);
     const TyInfo = @typeInfo(Ty);
@@ -100,11 +102,14 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         try doLoadGenOnInferenceThread(sch, params, modality);
         return;
     }
-    const model_bytes = params.resident_model_bytes orelse blk: {
+    const model_bytes = try fitAccel(sch, params, params.resident_model_bytes orelse blk: {
         const scanned = try residentModelDiskBytes(sch.allocator, sch.io, params.model_dir, params.config);
         break :blk residentGateBytes(scanned, params.entry.bytes_on_disk, true).?;
-    };
-    try decideServedContext(params, model_bytes, ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane)));
+    });
+    const declined = ane_declined or (params.gguf == null and engines_served.aneWanted(params.config, params.ane));
+    const served_prior = params.entry.served;
+    try decideServedContext(params, model_bytes, declined);
+    params.config.repro_inputs = @import("repro.zig").inputsDigest(sch.io, sch.allocator, params.model_dir);
 
     // GPU-memory pre-flight (MLX path). A Metal OOM during weight load / warmup
     // is thrown by MLX as a C++ exception that can't be caught across the C ABI,
@@ -130,9 +135,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         const gb = 1024.0 * 1024.0 * 1024.0;
         const sidecar: []const u8 = chosen_drafter orelse in_dir_drafter orelse "";
         const drafter_bytes: u64 = if (sidecar.len == 0) 0 else drafterResidentBytes(modelDiskBytes(sch.io, sidecar), dflash_mod.sidecarQuantBits(sch.io, sch.allocator, sidecar));
-        const mtp_on = params.config.mtp_override orelse params.mtp_enabled;
-        const mtp_bytes = mtpSidecarDiskBytes(sch.io, sch.allocator, params.model_dir, mtp_on);
-        const coarse_bytes = if (mtp_on) mtpCoarseBytes(params.config, mtp_mod.hasMtpHead(sch.io, sch.allocator, params.model_dir)) else 0;
+        const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
         const weights_bytes = model_bytes + drafter_bytes + mtp_bytes + coarse_bytes;
         const avail_bytes = availForLoad(sch.io, weights_bytes);
         log.info("[preflight] weights ~{d:.2} GB, available {d:.2} GB\n", .{
@@ -165,12 +168,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
                     });
                     return error.InsufficientMemory;
                 }
-                log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus headroom for warmup buffers and a baseline KV cache) but only {d:.1} GB is available. Close other models/apps (or wait for a prior mlx-serve to fully exit) and retry; pass --skip-mem-preflight to override.{s}\n", .{
+                log.err("Insufficient memory to load model: needs ~{d:.1} GB free ({d:.1} GB of weights{s} plus headroom for warmup buffers and a baseline KV cache) but only {d:.1} GB is available. Close other models/apps (or wait for a prior mlx-serve to fully exit) and retry; pass --skip-mem-preflight to override.\n", .{
                     @as(f64, @floatFromInt(loadRequirementBytes(weights_bytes))) / gb,
                     @as(f64, @floatFromInt(weights_bytes)) / gb,
                     if (drafter_bytes > 0) " and drafter" else "",
                     @as(f64, @floatFromInt(avail_bytes)) / gb,
-                    if (params.config.exl3 != null) " This Sushi pack keeps its experts resident here; `sushi` can stream them from SSD." else "",
                 });
                 return error.InsufficientMemory;
             },
@@ -228,6 +230,31 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         try Transformer.init(sch.io, sch.allocator, params.config.*);
     errdefer xfm_ptr.deinit();
 
+    // The pin and the served bound above ran before the weights: they billed the static
+    // `resident_bill`, whose dequant/scratch headroom collapsed the chunk (#1651). Now that
+    // the weights are resident, stamp `measured_resident` with this load's own delta — the
+    // baseline is `live_before`, after `makeRoomInRam`, so a second resident model never
+    // leaks in — then re-pin and re-decide so the hot-cache clamp and the forward read the
+    // measured width.
+    const resident_delta = mlxActiveBytes() -| live_before;
+    // Lazy weights under-read the delta (unmaterialized arrays hold nothing yet): a non-streamed pack's
+    // resident can never come out under its on-disk bytes, so floor there. A streamed bank is exempt —
+    // resident under the pack's size is its whole point.
+    params.config.measured_resident = if (params.config.caps().streamed_weights)
+        resident_delta
+    else
+        @max(resident_delta, model_bytes);
+    params.config.pinned_prefill_chunk = 0;
+    // The served bound re-decides only when this load decided it: a remembered record keeps
+    // its number — a reload's context never moves with the memory of that moment (#1365).
+    const served_remembered = served_prior.key != 0 and served_prior.state == .decided and
+        served_prior.key == params.entry.served.key;
+    if (!served_remembered) {
+        const epoch = params.entry.served.epoch;
+        params.entry.served = .{ .epoch = epoch };
+    }
+    try decideServedContext(params, model_bytes, declined);
+
     served_context.logDecided(params.entry.id, &params.entry.served);
 
     // Reserved-token suppression mask (never sample `<|fim_hole|>`-class
@@ -257,7 +284,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // Policy in mlx.applyWiredPolicy; re-applied in runLoadRequest /
     // runUnloadRequest so `fit` capacity tracks the live set across
     // load/unload churn (this early call covers warmup's forwards).
-    logWiredPolicy(mlx.applyWiredPolicy());
+    _ = mlx.applyWiredPolicy();
 
     // JIT-compile activation kernels. These are bound to THIS thread's mlx
     // stream — that's exactly the point of doing them here. Skipped entirely
@@ -282,14 +309,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     // (model declares vision in config but the safetensors didn't ship the
     // tower); other errors fail the whole load.
     var vision_ptr: ?*VisionEncoder = null;
-    // An outside plugin's tower is the plugin's own (`MediaHooks.tower`), not a pack's tensors the engine reads.
-    if (params.load_vision) if (xfm_ptr.plugin) |b| if (params.config.plugin.?.parsed.caps.images and params.config.plugin.?.outside) if (b.table.media) |hooks| {
-        const v = try sch.allocator.create(VisionEncoder);
-        v.* = VisionEncoder.initPlugin(sch.allocator, params.config.*, hooks, b.model);
-        vision_ptr = v;
-    };
-    // An in-tree plugin's towers run on the engine: decoded media in, its own prepare and tower.
-    if (params.load_vision and vision_ptr == null) if (pluginMedia(sch.allocator, params.config, xfm_ptr)) |pm| {
+    // A plugin's towers run on the engine, in-tree or outside: decoded media in, its own prepare and tower.
+    if (params.load_vision) if (pluginMedia(sch.allocator, params.config, xfm_ptr)) |pm| {
         const v = try sch.allocator.create(VisionEncoder);
         v.* = VisionEncoder.initPluginMedia(sch.allocator, params.config.*, pm);
         vision_ptr = v;
@@ -913,10 +934,10 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             var ns_buf: [128]u8 = undefined;
             var compose_buf: [224]u8 = undefined;
             var ids_buf: [64]u8 = undefined;
-            const int8 = if (xfm_ptr.plugin) |b| lane_qmm.int8Armed(@intFromPtr(b.model)) else false;
+            const int8: lane_qmm.PrefillMode = if (xfm_ptr.plugin) |b| lane_qmm.prefillMode(@intFromPtr(b.model)) else .off;
             // A launch's adapters change what the stored K/V mean (runtime ones at least): the launch's
             // id joins the layout namespace, so each launch gets its own SSD root beside `base`.
-            const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8);
+            const base_ns = kv_disk_cache.int8PrefillNamespace(&ns_buf, params.config.cacheLayoutNamespace(), int8) catch break :attach;
             const layout_ns: ?[]const u8 = blk: {
                 const ids = lora_stack.launchNamespace(&ids_buf, entry.path) orelse break :blk base_ns;
                 break :blk std.fmt.bufPrint(&compose_buf, "{s}|{s}", .{ base_ns orelse "", ids }) catch break :blk base_ns;
@@ -985,7 +1006,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
     }
     // Commit the same validated weight estimate used by the eviction gate
     // and preflight (zero means no disk estimate), plus a GPU-resident n-gram table.
-    const bytes_resident = committedTextBytes(model_bytes, params.config) + pleTableBill(sch.io, params.config);
+    const bytes_resident = committedTextBytes(model_bytes, params.config) + pleTableBill(sch.io, params.config, model_bytes);
 
     const bytes_live = mlxActiveBytes() -| live_before;
 
@@ -1012,6 +1033,8 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
         }
         warm_requests.timeRounds(sch, entry);
     }
+    // Everything the load serves itself has run: what follows is served to whoever asks.
+    if (entry.transformer) |xfm| plugin_driver.ready(xfm);
 
     sch.registry.mutex.lockUncancelable(sch.io);
     entry.bytes_live = bytes_live;
@@ -1025,6 +1048,29 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
             log.warn("[hot-cache] pack identity not started: {s}\n", .{@errorName(err)});
         };
     }
+}
+
+/// `billed` where it fits as memory stands, with the MTP terms, else the bill without the plugin's accelerators
+/// (`declineAccel`); before anything reads the bill. Nothing is unloaded here: the preflight makes room for the bill
+/// this returns, so an idle model never leaves for an optional speed-up. An optional drafter is the preflight's to drop.
+fn fitAccel(sch: *Scheduler, params: anytype, billed: u64) !u64 {
+    const b = params.config.plugin orelse return billed;
+    if (params.config.accel_declined or b.table.weights.resident_bytes == null) return billed;
+    if (@import("runtime/preflight.zig").accelOverCap(sch.io, params.config, billed, sch.registry.max_resident_mem))
+        return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
+    if (scheduler_mod.skip_mem_preflight) return billed;
+    const mtp_bytes, const coarse_bytes = mtpBill(sch, params);
+    const with = billed + mtp_bytes + coarse_bytes;
+    if (!memInsufficientForLoad(with, availForLoad(sch.io, with))) return billed;
+    return (try declineAccel(sch.allocator, sch.io, params.model_dir, params.config, billed)) orelse billed;
+}
+
+/// The preflight's MTP terms beside the weights: the head's sidecar and its coarse shortlist head.
+fn mtpBill(sch: *Scheduler, params: anytype) struct { u64, u64 } {
+    const mtp_on = params.config.mtp_override orelse params.mtp_enabled;
+    const mtp_bytes = mtpSidecarDiskBytes(sch.io, sch.allocator, params.model_dir, mtp_on);
+    const coarse_bytes = if (mtp_on) mtpCoarseBytes(params.config, mtp_mod.hasMtpHead(sch.io, sch.allocator, params.model_dir)) else 0;
+    return .{ mtp_bytes, coarse_bytes };
 }
 
 /// The served context of an MLX load, before the plugin opens: from static inputs (the model's own resident bill
@@ -1098,7 +1144,7 @@ fn modulePackFingerprint(a: std.mem.Allocator, io: std.Io, path: []const u8, fin
         if (err != error.FileNotFound) return err;
         break :blk "{}";
     };
-    try configuredPackFiles(aa, &names, try std.json.parseFromSliceLeaky(std.json.Value, aa, config, .{}));
+    try configuredPackFiles(aa, &names, try json_text.parseValue(aa, config));
     const token_map: kv_disk_cache.module_record.TokenMap = blk: {
         for ([_][]const u8{ "engram-token-map.u32", "engram_token_map.json" }) |name| {
             _ = dir.statFile(io, name, .{}) catch |err| {
@@ -1192,4 +1238,60 @@ test "module pack identity follows selected weights and token map precedence" {
     const changed = try modulePackFingerprint(testing.allocator, io, path, "root");
     defer testing.allocator.free(changed);
     try testing.expect(!std.mem.eql(u8, binary, changed));
+}
+
+// Bar: a load whose accelerators do not fit as memory stands declines them and unloads no idle model for them; the
+// idle model's residency is the registry's, and the load is billed without the accelerators.
+test "fitAccel: a load whose accelerators do not fit declines them, and no idle model is unloaded for them" {
+    const abi = @import("../../abi/plugin.zig");
+    const system = @import("../../sdk/util/system.zig");
+    const T = struct {
+        fn accel(_: *const abi.Parsed, _: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
+            out.* = if (std.mem.indexOf(u8, settings_json.slice(), "\"accel\":false") != null) shards else 4 << 40;
+            return .ok;
+        }
+    };
+    const a = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "model.safetensors", .data = "0123456789" });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buf[0..try tmp.dir.realPath(io, &buf)];
+    const hooks: abi.WeightHooks = .{ .resident_bytes = &T.accel };
+    const table: abi.ModelTable = .{ .name = .of("t"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .cache = undefined, .weights = &hooks };
+    var binding: @import("plugin/config.zig").Binding = .{ .table = &table };
+    var config: model_mod.ModelConfig = .{ .num_hidden_layers = 2, .hidden_size = 64, .plugin = &binding };
+    const billed = try residentModelDiskBytes(a, io, dir, &config);
+    try testing.expectEqual(@as(u64, 4 << 40), billed);
+
+    // An idle model that would make room for them, and a reading of free memory that holds only the lean load.
+    var sch: Scheduler = undefined;
+    sch.allocator = a;
+    sch.io = io;
+    sch.registry = try model_registry_mod.ModelRegistry.init(a, io, null, 4, 0, null);
+    defer sch.registry.deinit();
+    sch.warm_queue = .empty;
+    sch.hot_prefix_cache = null;
+    const idle = try sch.registry.registerStub("idle", "idle", 8 << 40);
+    sch.registry.mutex.lockUncancelable(io);
+    sch.registry.markReadyLocked(idle, 8 << 40);
+    sch.registry.mutex.unlock(io);
+    const saved = system.memoryOverrides().*;
+    defer system.memoryOverrides().* = saved;
+    system.memoryOverrides().load_available = 4 << 30;
+
+    const params = .{ .config = &config, .model_dir = dir, .mtp_enabled = false, .entry = .{ .id = @as([]const u8, "new") } };
+    try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
+    try testing.expect(config.accel_declined);
+    // The startup model enters here directly, without the scheduler's resident-cap check.
+    config.accel_declined = false;
+    system.memoryOverrides().load_available = 8 << 40;
+    system.memoryOverrides().device_working_set = 8 << 40;
+    sch.registry.max_resident_mem = 0;
+    try testing.expectEqual(billed, try fitAccel(&sch, params, billed));
+    sch.registry.max_resident_mem = 8 << 30;
+    try testing.expectEqual(@as(u64, 10), try fitAccel(&sch, params, billed));
+    try testing.expect(config.accel_declined);
+    try testing.expectEqual(model_registry_mod.LoadState.ready, idle.state);
 }

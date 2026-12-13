@@ -7,13 +7,6 @@ decided: the measured default stays, the losing opt-in was deleted. Engine code 
 (`spec/`, `cache/`, `kv/`, `sampling/`, `generate/`), shared blocks and kernels under `src/sdk/blocks/` and
 `src/kernels/`.
 
-### ds4's disk-only tails are not resident weights
-Qwen's BF16 n-grams and V4.1's encoded Engram rows live outside ds4's weight mapping. Billing the full file can
-refuse a model whose mapped weights and session fit. Deduct their tensor bytes only after the header's encoding,
-types, shapes, offsets, page alignment and file bounds satisfy the pinned native unmapping rules. Carry that
-count through ds4 routes, the load gate and adapter estimates; llama routes retain the full bill.
-Guards: `GGUF accounting` tests in the reader, CPU route, preflight and ds4 adapter.
-
 ## Sampling
 
 ### `top_p: 0` masked every token and sampled uniform garbage
@@ -188,6 +181,30 @@ size later; chunked prefills free a different size every chunk. Fix: `mlx_clear_
 once per emitted block, un-skippable. The repro must vary the shape that drives allocation size, and sample the
 footprint during the request (`vmmap -summary`, `Physical footprint (peak)`).
 
+### A wrapped table left the wired set, and every prompt paged it back in
+Defect: on MLX 0.33 DeepSeek-V4.1 NVFP4 read its prompt about 17% slower (TTFT +0.67 s) with the same decode and text.
+The GPU memory trace showed ~105 GB leaving residency about 2 s after each request and returning during the next prompt.
+Cause: the runner holds its two Engram tables (104.5 GB) as no-copy buffers, and MLX 0.33 (upstream #4883) stopped
+adding no-copy buffers to its residency set. Nothing compared what MLX tracks with what it wires, so only prefill time
+showed it; a capped wired limit (#1447) had hit the same class before.
+Fix: `patches/mlx-metal-wire-user-buffers.patch` wires every no-copy wrap for its life again and exports
+`mlx_metal_residency_stats`; every `applyWiredPolicy` logs `wired W of T MB tracked` and warns when W < T.
+Guards: the `wired residency` tests in `src/mlx/ffi.zig`; the patch inverts upstream's "user buffer is not wired" test.
+
+### A start-up call built MLX's device first, and the residency refresh latched off
+Defect: with the allocator accounts on, DeepSeek-V4.1 NVFP4 read its prompt 43% slower (TTFT +2.4 s) with the same
+decode and text. The GPU memory trace showed all ~447 GB leaving residency about 2 s after the GPU idled, while
+`[wired]` still said every byte was wired.
+Cause: macOS drops a residency set's standing request after GPU idle; MLX re-requests it only when
+`MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS` is above 0, read once when the device is built. mlx-serve exported 1000 from
+`main` with a "must run before MLX builds its device" comment; the accounts' enable built the device above it, so MLX
+latched 0. The `[wired]` check compares MLX's bookkeeping with itself and could not see it.
+Fix: `patches/mlx-metal-wire-user-buffers.patch` makes 1000 MLX's own default on macOS (a user's 0 still opts out),
+reports the interval the sets read as `mlx_metal_residency_stats`' fourth field, and `[wired]` warns when it is 0. The
+same patch lets an apply at an unchanged limit wire buffers that did not fit at their allocation.
+Guards: the `wired residency` tests in `src/mlx/ffi.zig` (the refresh read after the test process built the device
+first, and an equal-limit apply that must wire a buffer made while cached buffers filled the set).
+
 ### SSM state init, the parameter-free norm, Nemotron's dt limit
 Defect: three load-time traps on hybrid trunks. Fix: init checks `ssm_state.ctx == null` (`initialized` is set after
 the conv update, before the recurrence exists); a parameter-free RMS norm passes `ones([dim])` (mlx-c crashes on a
@@ -278,8 +295,11 @@ delta-encoded (the layer computes `1 + w`), and an unfolded head engages at ~0% 
 tests; OptiQ quantizes `embed_tokens` to 8-bit beside a 4-bit trunk and reading it as 4-bit crashed the server. Fix:
 quant params solved per weight from geometry; norms auto-fold when delta-encoded (`mtpNormNeedsRepair` reads the
 negative fraction); embed params resolved per weight; verification always uses the trunk head; a pending history stash
-makes `mc.step` stale (`mtpRoundOff0`). Guard: the detect/fold and optiq tests in `sdk/spec/mtp/mtp.zig`,
-`tests/test_mtp_equivalence.sh`.
+makes `mc.step` stale (`mtpRoundOff0`). A raw-HF head can still slip the whole-head probe: delta gammas are not
+uniformly negative — Qwen3.5-2B's tight norms carry 0-1% negatives under the 5% bar while the wide pre_fc norms run
+~99%, so `mtpNormsAreDeltaEncoded` must probe every norm the head owns, not a subset (a sidecar file's weights map
+has no trunk anchors, so the per-norm repair never sees it either). Guard: the detect/fold and optiq tests in
+`sdk/spec/mtp/mtp.zig`, `tests/test_mtp_equivalence.sh`.
 
 ### MTP auto-depth profiles are full-round tensor fingerprints
 Defect: the Qwen3.8-27B 4-bit pack stayed at auto depth 6 though depth 8 ran 1.21x faster on the G17 NAX lane;
@@ -1049,6 +1069,14 @@ can hold unequally. Fix: the arms sample alternate stripes of the whole table, a
 on fresh rows (6 times at most) until one reads SERIAL. Guard: `ngram prefill calibration: both arms sample the whole
 table ...`, `... a POOLED warm verdict is re-measured ...`.
 
+### `ngram_warm` counted bytes read, and a dashboard read it as bytes resident
+Defect: `/props` `ngram_warm {bytes, total}` sat at 32.0/32.0 GB for a week while the table's pages came and went;
+an ops dashboard summed it as evictable RAM (#1244). Cause: `bytes` is the warm pass's progress and stays at `total`
+once the pass ends; completion says nothing about what the page cache kept. Fix: the object carries `resident`, a
+`mincore` sample over the table's regions, taken when the warm ends and refreshed by `/props` at most once a minute.
+Guard: `ngram table warm: touches the whole file in the background; close() joins mid-warm` (resident equals the file
+after the pass, zero after close).
+
 ### A contaminated round-cost cell that no trial could re-measure
 Defect: the 27B pack benched 51 tok/s on a day it did 66: a persisted w2 cell read 3x w1, so the plan never left width
 1, and a measured cell is never a trial target. Cause: rounds interleaved with other slots' prefill chunks carried
@@ -1491,13 +1519,6 @@ is dropped. Under steady pressure the retry timed out again as often as not, so 
 a time instead of all ~70 GB at once: 0 of 23 of the same reloads timed out, and the eval took 6-24 s where one batch
 took up to 59 s. Guard: `a load the GPU timed out or ran out of memory on fails for that reason, not as a broken pack`;
 live, warm reloads beside a busy 32 GB app after the last model's memory is freed.
-
-### A DeepSeek-V4.1 GGUF with its DSpark file beside it failed to load on ds4
-Defect: ivanfioravanti's DS4 IQ2 pack died at boot on the ds4 engine (`error: LoadFailed`) unless `--no-ds4-mtp`.
-Cause: the adapter hands ds4 any `-DSpark-`/`-MTP-` GGUF in the model's folder, and the pinned ds4 refuses every
-support GGUF (and `--dspark`) for the V4.1 family. Fix: `engine_pick.ds4Spec` says which archs take one; the adapter
-logs and skips the file for the rest (`--mlx-gguf` still drafts with it). Guard: `open: a support GGUF beside the
-model reaches ds4 only for an arch that takes one` + `ds4Spec: DeepSeek-V4.1 takes no support GGUF in ds4`.
 
 ### A DeepSeek-V4.1 pack whose vision tower the build cannot read failed the whole load
 Defect: the EXL3 repack (its tower EXL3 too) died at boot with `EngineFailed` instead of serving text with vision off.

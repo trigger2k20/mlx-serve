@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Live state of an in-chat media generation.
@@ -45,13 +46,13 @@ struct MediaGenProgress: Equatable {
 enum MediaGenError: LocalizedError {
     case emptyInput(String)
     case notDownloaded(String)
-    case server(String)
+    case server(String, code: String? = nil)
 
     var errorDescription: String? {
         switch self {
         case .emptyInput(let what):  return "\(what) is empty."
         case .notDownloaded(let n):  return "\(n) is not downloaded."
-        case .server(let m):         return m
+        case .server(let m, _):      return m
         }
     }
 }
@@ -95,6 +96,11 @@ enum MediaSSE {
         guard let b64 = ev["preview"] as? String else { return nil }
 
         return Data(base64Encoded: b64)
+    }
+
+    static func previewImage(_ ev: [String: Any]) -> NSImage? {
+        guard let data = previewJPEG(ev) else { return nil }
+        return NSImage(data: data)
     }
 
     /// Readable label for the stage names the engines emit. An unknown stage is

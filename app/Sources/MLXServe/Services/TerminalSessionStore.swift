@@ -143,22 +143,12 @@ final class TerminalSessionStore: ObservableObject {
             }
             let budget = server.chatModelInfo?.agentBudget ?? AgentBudget.fallback
             warnIfSmallContext(agentId: cli.id, budget: budget)
-            let run = { (detection: OpenCodeDetection?) in
-                let cmd = CLILauncher.launchCommand(
-                    cli, baseURL: self.server.baseURL, servedModelId: self.server.chatModelId ?? "mlx-serve",
-                    budget: budget,
-                    entries: AgentModelEntry.chatEntries(from: self.server.allModels),
-                    workingDirectory: s.workspace, resume: s.resumes, opencodeDetection: detection)
-                self.install(handle: self.makeHandle(id: id, executable: cmd.executable, args: cmd.args), cli: nil, for: id)
-            }
-            guard cli.id == "opencode" || cli.id == "opencode2" else { run(nil); return }
-            // The OpenCode version probe runs a login shell: off the main thread, like `detectInstalled`.
-            let forcedV2 = cli.id == "opencode2"
-            Task {
-                let detection = await Task.detached { CLILauncher.probeOpenCode(forcedV2: forcedV2) }.value
-                guard sessions.session(id)?.phase == .preparing else { return }
-                run(detection)
-            }
+            let cmd = CLILauncher.launchCommand(
+                cli, baseURL: server.baseURL, servedModelId: server.chatModelId ?? "mlx-serve",
+                budget: budget,
+                entries: AgentModelEntry.chatEntries(from: server.allModels),
+                workingDirectory: s.workspace, resume: s.resumes)
+            install(handle: makeHandle(id: id, executable: cmd.executable, args: cmd.args), cli: nil, for: id)
             return
         }
         let agent = sandboxAgent(s)
@@ -263,5 +253,17 @@ final class TerminalSessionStore: ObservableObject {
         endRuntime(id)
         endedHandles.removeValue(forKey: id)
         sessions.close(id)
+    }
+
+    /// Stop a live session without removing its row (`resumes = true`) and
+    /// shut down the sandbox VM when no other sandbox session is active.
+    func suspend(_ id: UUID) {
+        guard let s = sessions.session(id), s.canSuspend else { return }
+        endRuntime(id)
+        endedHandles.removeValue(forKey: id)
+        sessions.suspend(id)
+        if s.kind == .sandbox && !sessions.hasActiveSandboxSession {
+            sandbox.teardownIfUnpinned()
+        }
     }
 }

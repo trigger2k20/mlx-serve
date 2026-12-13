@@ -58,6 +58,7 @@ const large_page = @import("../../../../sdk/util/large_page_allocator.zig");
 const disk_writer = @import("writer.zig");
 pub const module_record = @import("module_record.zig");
 const log = @import("../../../../sdk/util/log.zig");
+const token_scan = @import("../../../../sdk/util/token_scan.zig");
 const boundary_mod = @import("../boundary.zig");
 
 const KVCache = transformer_mod.KVCache;
@@ -113,36 +114,8 @@ pub fn diskBudgetFromFreeSpace(operator_cap: u64, free_bytes: u64, volume_bytes:
     return budget;
 }
 
-/// macOS `struct statfs`, leading fields only; the rest is slack. std has no binding for it.
-const DarwinStatfs = extern struct {
-    f_bsize: u32,
-    f_iosize: i32,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    tail: [4096]u8,
-};
-
-/// Linux glibc `struct statfs` (LP64: __fsword_t = long, fsblkcnt_t = unsigned long).
-const LinuxStatfs = extern struct {
-    f_type: i64,
-    f_bsize: i64,
-    f_blocks: u64,
-    f_bfree: u64,
-    f_bavail: u64,
-    f_files: u64,
-    f_ffree: u64,
-    f_fsid: extern struct { val: [2]i32 },
-    f_namelen: i64,
-    f_frsize: i64,
-    f_flags: i64,
-    f_spare: [4]i64,
-};
-
-const StatfsBuf = if (builtin.os.tag.isDarwin()) DarwinStatfs else LinuxStatfs;
-extern "c" fn statfs(path: [*:0]const u8, buf: *StatfsBuf) c_int;
+const StatfsBuf = @import("../../../../sdk/util/statfs.zig").Statfs;
+const statfs = @import("../../../../sdk/util/statfs.zig").statfs;
 extern "kernel32" fn GetDiskFreeSpaceExA(path: [*:0]const u8, avail: *u64, total: *u64, free: ?*u64) callconv(.winapi) i32;
 extern fn msv_volume_free_for_use(path: [*:0]const u8) u64;
 
@@ -1116,13 +1089,25 @@ pub const DiskTier = struct {
         if (self.writer) |w| w.drain();
     }
 
+    pub const PersistDeadline = struct {
+        limit_ms: i64,
+        shutdown_ms: ?*const std.atomic.Value(i64) = null,
+
+        pub fn untilMs(self: PersistDeadline) i64 {
+            const shutdown = self.shutdown_ms orelse return self.limit_ms;
+            const armed = shutdown.load(.acquire);
+            return if (armed > 0) @min(self.limit_ms, armed) else self.limit_ms;
+        }
+    };
+
     /// `drainWriter` bounded by `deadline_ms` on `clock` (any type with `nowMs() i64`). At the
     /// deadline whatever is still queued is fenced, so neither this call nor `deinit` writes it;
     /// each entry keeps its last landed manifest. Returns the bytes dropped.
-    pub fn drainWriterUntil(self: *DiskTier, clock: anytype, deadline_ms: i64) u64 {
+    pub fn drainWriterUntil(self: *DiskTier, clock: anytype, deadline: PersistDeadline) u64 {
         const w = self.writer orelse return 0;
         while (true) {
-            const left_ms = deadline_ms - clock.nowMs();
+            const now = clock.nowMs();
+            const left_ms = deadline.untilMs() - now;
             if (left_ms <= 0) break;
             // Short waits, so the deadline is read on the caller's clock.
             const wait: std.Io.Timeout = .{ .duration = .{ .raw = .fromMilliseconds(@min(left_ms, 50)), .clock = .boot } };
@@ -1420,8 +1405,7 @@ pub const DiskTier = struct {
             if (e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant, quant)) continue;
             const max_shared = @min(@min(e.tokens.len, prompt_ids.len), mediaSharedBound(e.media, media));
-            var shared: usize = 0;
-            while (shared < max_shared and e.tokens[shared] == prompt_ids[shared]) shared += 1;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens[0..max_shared], prompt_ids);
             const usable: u32 = @intCast(@min(shared, e.kv_len));
             // Strict: the caller may restore one row short of a full match.
             if (e.ring) |r| if (usable <= r.floor(self.chunk_tokens)) continue;
@@ -1463,8 +1447,7 @@ pub const DiskTier = struct {
             if (e.has_tools != has_tools) continue;
             if (!std.meta.eql(e.quant, quant)) continue;
             const max_shared = @min(@min(e.tokens.len, prompt_ids.len), mediaSharedBound(e.media, media));
-            var shared: usize = 0;
-            while (shared < max_shared and e.tokens[shared] == prompt_ids[shared]) shared += 1;
+            const shared = token_scan.commonPrefixLen(u32, e.tokens[0..max_shared], prompt_ids);
             const usable: u32 = @intCast(@min(@min(shared, e.kv_len), @as(usize, limit)));
             const cp = self.highestSsmPosAtOrBelow(i, usable) orelse {
                 if (hybridSkipDiagnosis(e, shared, usable, HYBRID_SKIP_DIAG_MIN_TOKENS)) |diag| {
@@ -2876,8 +2859,14 @@ pub const DiskTier = struct {
             if (entry.base > c0) return error.SlidingRowsDropped;
             const r0: u32 = c0 - @as(u32, @intCast(entry.base));
             const r1: u32 = c1 - @as(u32, @intCast(entry.base));
-            try self.appendSlice(&list, li, "k", entry.keys, r0, r1, s);
-            try self.appendSlice(&list, li, "v", entry.values, r0, r1, s);
+            if (entry.prefix_len > 0) {
+                const pl: u32 = @intCast(entry.prefix_len);
+                try self.appendSplitSlice(&list, li, "k", entry.prefix_keys, entry.keys, pl, r0, r1, s);
+                try self.appendSplitSlice(&list, li, "v", entry.prefix_values, entry.values, pl, r0, r1, s);
+            } else {
+                try self.appendSlice(&list, li, "k", entry.keys, r0, r1, s);
+                try self.appendSlice(&list, li, "v", entry.values, r0, r1, s);
+            }
             if (affine) {
                 try self.appendSlice(&list, li, "ks", entry.keys_scales, r0, r1, s);
                 try self.appendSlice(&list, li, "kb", entry.keys_biases, r0, r1, s);
@@ -2911,6 +2900,41 @@ pub const DiskTier = struct {
         defer self.allocator.free(path_z);
         try mlx.check(mlx.mlx_save_safetensors(@ptrCast(path_z.ptr), tensor_map, meta_map));
         return fileSize(self.io, path) orelse 0;
+    }
+
+    fn appendSplitSlice(
+        self: *DiskTier,
+        list: *std.ArrayList(NamedTensor),
+        layer: usize,
+        kind: []const u8,
+        prefix: mlx.mlx_array,
+        tail: mlx.mlx_array,
+        plen: u32,
+        c0: u32,
+        c1: u32,
+        s: mlx.mlx_stream,
+    ) !void {
+        if (c1 <= plen) return self.appendSlice(list, layer, kind, prefix, c0, c1, s);
+        if (c0 >= plen) return self.appendSlice(list, layer, kind, tail, c0 - plen, c1 - plen, s);
+        const psh = mlx.getShape(prefix);
+        const tsh = mlx.getShape(tail);
+        if (psh.len != 4 or tsh.len != 4) return error.DiskCacheBadShape;
+        const sd = [_]c_int{ 1, 1, 1, 1 };
+        var ps = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ps);
+        var ts = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(ts);
+        try mlx.check(mlx.mlx_slice(&ps, prefix, &[_]c_int{ 0, 0, @intCast(c0), 0 }, 4, &[_]c_int{ psh[0], psh[1], @intCast(plen), psh[3] }, 4, &sd, 4, s));
+        try mlx.check(mlx.mlx_slice(&ts, tail, &[_]c_int{ 0, 0, 0, 0 }, 4, &[_]c_int{ tsh[0], tsh[1], @intCast(c1 - plen), tsh[3] }, 4, &sd, 4, s));
+        const parts = [_]mlx.mlx_array{ ps, ts };
+        const vec = mlx.mlx_vector_array_new_data(&parts, 2);
+        defer _ = mlx.mlx_vector_array_free(vec);
+        var joined = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(joined);
+        try mlx.check(mlx.mlx_concatenate_axis(&joined, vec, 2, s));
+        const key = try std.fmt.allocPrint(self.allocator, "l{d}.{s}", .{ layer, kind });
+        errdefer self.allocator.free(key);
+        try list.append(self.allocator, .{ .key = key, .arr = joined });
     }
 
     fn appendSlice(
@@ -4467,11 +4491,17 @@ pub fn modelFingerprintWithLayout(
     return std.fmt.allocPrint(allocator, "{x:0>16}", .{h.final()});
 }
 
-/// The layout namespace of a load whose prompts went through the LOSSY int8 prefill (`lane_qmm.int8Armed`): its K/V
-/// and recurrent state are not the fp prefill's, so it gets a root of its own beside `base`.
-pub fn int8PrefillNamespace(buf: []u8, base: ?[]const u8, int8: bool) ?[]const u8 {
-    if (!int8) return base;
-    return std.fmt.bufPrint(buf, "{s}{s}int8-prefill-v1", .{ base orelse "", if (base != null) "+" else "" }) catch base;
+const PrefillMode = @import("../../../../sdk/blocks/qmm/lane_qmm.zig").PrefillMode;
+
+/// Each lossy prefill produces distinct K/V and recurrent state.
+pub fn int8PrefillNamespace(buf: []u8, base: ?[]const u8, mode: PrefillMode) !?[]const u8 {
+    const tag: []const u8 = switch (mode) {
+        .off => return base,
+        .lane => "int8-prefill-v1",
+        .w8a8 => "w8a8-v1",
+        .w8a8_experts => "w8a8-experts-v1",
+    };
+    return try std.fmt.bufPrint(buf, "{s}{s}{s}", .{ base orelse "", if (base != null) "+" else "", tag });
 }
 
 /// Default persistence root: `~/.mlx-serve/kv-cache`.
@@ -4498,10 +4528,7 @@ fn clampAdd(base: u64, delta: i64) u64 {
 
 /// Length of the longest common prefix of two token slices.
 pub fn commonPrefixLen(a: []const u32, b: []const u32) usize {
-    const n = @min(a.len, b.len);
-    var i: usize = 0;
-    while (i < n and a[i] == b[i]) : (i += 1) {}
-    return i;
+    return token_scan.commonPrefixLen(u32, a, b);
 }
 
 pub var chunk_share_override: ?bool = null;
@@ -6749,12 +6776,12 @@ test "modelFingerprint: an int8 prefill gets its own SSD root" {
     const dir = try std.fmt.allocPrint(testing.allocator, "{s}/m", .{base});
     defer testing.allocator.free(dir);
 
-    var fps: [4][]u8 = undefined;
+    var fps: [8][]u8 = undefined;
     var n: usize = 0;
     defer for (fps[0..n]) |f| testing.allocator.free(f);
-    for ([_]?[]const u8{ null, "scaled-rope-v1" }) |layout| for ([_]bool{ false, true }) |int8| {
+    for ([_]?[]const u8{ null, "scaled-rope-v1" }) |layout| for (std.enums.values(PrefillMode)) |int8| {
         var nb: [64]u8 = undefined;
-        fps[n] = try modelFingerprintWithLayout(testing.allocator, io, dir, int8PrefillNamespace(&nb, layout, int8), null);
+        fps[n] = try modelFingerprintWithLayout(testing.allocator, io, dir, try int8PrefillNamespace(&nb, layout, int8), null);
         n += 1;
     };
     const old = try modelFingerprint(testing.allocator, io, dir);
@@ -7889,7 +7916,7 @@ test "DiskTier: the shutdown drain fences what is still queued at its deadline, 
         try testing.expect(tier.writer != null);
         tier.writer.?.setPaused(true);
         _ = try tier.appendCommit(cache.entries, 640, cache.config, &tokens, false, null, s);
-        try testing.expect(tier.drainWriterUntil(PastClock{}, 1_000) > 0);
+        try testing.expect(tier.drainWriterUntil(PastClock{}, .{ .limit_ms = 1_000 }) > 0);
     }
     var rescanned = try DiskTier.init(testing.allocator, io, base, "fp-deadline", 0, 128);
     defer rescanned.deinit();

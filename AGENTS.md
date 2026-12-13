@@ -18,7 +18,7 @@ Native Zig server running MLX-format LMs on Apple Silicon; OpenAI/Anthropic/Olla
 
 ## Stack
 
-Zig 0.17.0 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`; the patches in `patches/` applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); jinja.cpp (wangzhaode, Apache-2.0, NOT llama.cpp's) as `lib/jinja_cpp/libjinja.a`; stb_image + libwebp; safetensors; BPE. Embedded engines: ds4 (`lib/ds4`, DSV4-Flash GGUF), libllama (`lib/llama`, generic GGUF), the Neural Engine runtime (`lib/ane`). Absorbed in-tree: sushi's EXL3 + STQ (`src/sdk/quant/exl3/sushi/`, module `sushi_exl3`, `zig build exl3-test`) and davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
+Zig 0.17.1 (pinned via `scripts/fetch-zig.sh`); mlx + mlx-c PINNED SUBMODULES (`lib/mlx-src`, `lib/mlxc-src`; the patches in `patches/` applied by the build scripts) self-built NAX-enabled by `scripts/build-mlx.sh` into `lib/mlx/` (FFI `src/mlx/ffi.zig`); pure-Zig Jinja2 template engine (`src/host/chat/template/`, ported from Sushi); stb_image + libwebp; safetensors; BPE. Embedded engines: libllama (`lib/llama`, GGUF), the Neural Engine runtime (`lib/ane`). Absorbed in-tree: davidtai's mlx-stream expert streamer (`src/sdk/weights/streamed/`, shipped in the kit as `kit.streamed`).
 
 ## Layout (`src/`)
 
@@ -28,12 +28,12 @@ the PLUGIN tables (`abi/plugin.zig` model, `abi/media.zig` media, `abi/quant.zig
 | Area | Role |
 |---|---|
 | `main.zig`, `env.zig` | Entry, CLI flags + subcommands; every environment variable registered in `env.zig` (kind, owner, since) |
-| `exe.zig`, `host_unit.zig`, `engine_unit.zig`, `modules_unit.zig` | `-Dunits` roots: the host, the MLX engine, the module archs it calls by symbol (`engines/mlx/modules/call.zig`: DSpark, the cluster worker, EXL3 experts, qwen4's MTP head) and each plugin group (`unit_<g>.zig`, generated) as their own objects, each under 3 GB of compiler memory (`scripts/unit_memory.py`); `shared_all.zig` lists every `Shared` the host owns |
+| `exe.zig`, `host_unit.zig`, `engine_unit.zig`, `modules_unit.zig` | `-Dunits` roots: the host, the MLX engine, the module archs it calls by symbol (`engines/mlx/modules/call.zig`: DSpark, the cluster worker, qwen4's MTP head) and each plugin group (`unit_<g>.zig`, generated) as their own objects, each under 3 GB of compiler memory (`scripts/unit_memory.py`); `shared_all.zig` lists every `Shared` the host owns |
 | `host/` | Everything model-agnostic: `http/` (router, conn, SSE, WS, multipart, auth), `api/` (OpenAI, Anthropic, Responses, Ollama, embeddings, `/v1/models`, providers, transcription), `chat/` (templates, `tools/` one file per dialect, `reasoning/`, stops, format corpus + traffic replay), `registry/` (discovery, modality map, model settings, load progress), `gpu_thread/` (what connection threads hand the GPU thread: the `Scheduler`'s queues, load/submit/media/vision/embed requests), `engines/` (`mlx.zig` = the ONE way into the MLX engine, a table of calls; `stream.zig` = a request's output every engine fills through `Sink.event`; `served.zig` = the other engines), `media/` (request media), `media_jobs/` (media-gen jobs, previews), `lan/`, `launch/`, `cli/`, `metrics/`, `plugins/` (outside dylibs, `mlx-serve plugin new\|check\|install`), `sandbox/` |
 | `abi/` | Extern tables only, no globals: engine, model plugin, media, quant, `Host`, dylib manifest; `contract_test.zig` + `exactness_test.zig` run every engine |
 | `engines/mlx/` | Our engine, reached by the host only through `api.zig` (the table `host/engines/mlx.zig` declares): `runtime/` (the inference thread: sole MLX caller, loads, media jobs, offloaded engines), `scheduler.zig` + `step.zig` (slots, admission in `admission/`, batching in `batching/`/`batched/`), `loop_stop.zig`, `generate/`, `sampling/`, `grammar/`, `spec/` (PLD, drafter, DFlash/DSpark, MTP rounds, round cost), `kv/`, `cache/` (prefix cache, SSD tier `cache/ssd/`), `ssm/`, `cluster/` (Thunderbolt RDMA), `plugin/` (the DRIVER that serves a plugin table, its proofs and tapes), `load/` + `forward/` + `transformer.zig` (the legacy `Transformer` the unflipped archs still run) |
-| `engines/{ds4,llama,ane}/` | One adapter each over its runtime (`lib/ds4`, `lib/llama` + `lib/llama_shim`, `lib/ane`); `engines/own_thread/` is what the three share |
-| `sdk/` | Everything a plugin imports: `bases/` (decoder, hybrid, encoder, DiT skeletons + `bases/blocks/` the blocks they compose; `bases/kda_hybrid/` the KDA-hybrid base GLM-5.3-Flash and Ling 3.0 share), `blocks/` (attention, mlp, moe, gdn, kda, ssm, conv, norms, rope, hc, linear, qmm, dit, schedulers), `quant/` (affine/fp8/mxfp8/nvfp4, `hadamard/`, `exl3/`, `gguf/`, `fp8_block128`), `weights/` (resident, streamed SSD banks, LoRA), `spec/` (MTP head), `vision/` (SigLIP, Qwen3-VL, DINOv3, M-RoPE), `media/` (job progress, previews, JPEG) + `mesh/` (pure-Zig mesh/GLB/xatlas), `tokenizer/`, `testing/` (fixtures, conformance, fake host, `kernel_contract/`), `util/` (`shared.zig`, `log.zig`, `rtfmt.zig`) |
+| `engines/{llama,ane}/` | One adapter each over its runtime (`lib/llama` + `lib/llama_shim`, `lib/ane`); `engines/own_thread/` is what the two share |
+| `sdk/` | Everything a plugin imports: `bases/` (decoder, hybrid, encoder, DiT skeletons + `bases/blocks/` the blocks they compose; `bases/kda_hybrid/` the KDA-hybrid base GLM-5.3-Flash and Ling 3.0 share), `blocks/` (attention, mlp, moe, gdn, kda, ssm, conv, norms, rope, hc, linear, qmm, dit, schedulers), `quant/` (affine/fp8/mxfp8/nvfp4, `hadamard/`, `gguf/`, `fp8_block128`, `fp8_rows`), `weights/` (resident, streamed SSD banks, LoRA), `spec/` (MTP head), `vision/` (SigLIP, Qwen3-VL, DINOv3, M-RoPE), `media/` (job progress, previews, JPEG) + `mesh/` (pure-Zig mesh/GLB/xatlas), `tokenizer/`, `testing/` (fixtures, conformance, fake host, `kernel_contract/`), `util/` (`shared.zig`, `log.zig`, `rtfmt.zig`) |
 | `plugins/<name>/` | One model family or media backend each: `plugin.zig` (the table), `config.zig` (MLX-free claim + parse + bill), its own blocks, `kernels/`, `fixtures/`, proofs, and its `AGENTS.md` (its rules and quirks: read it before touching the model). `_template*` = the barebones plugins, `_example*` = the kit's |
 | `mlx/` | `ffi.zig` (mlx-c), `ops.zig` (the op layer: a `Graph` owns what it makes), `scope.zig`, `kernels.zig` (the kernel loader), `state.zig` |
 | `kernels/<area>/` | Metal/CUDA kernels two or more plugins use (one model's own: `plugins/<name>/kernels/`); every file listed with its sha256 in `kernels/digests.txt` |
@@ -64,7 +64,6 @@ Generation defaults for omitted fields: body > model `generation_defaults` > glo
 - mlx + mlx-c: submodules built by `scripts/build-mlx.sh` (deployment target 26.2 → NAX kernels; script + `tests/test_mlx_staged_nax.sh` ASSERT `*_nax` in the metallib). Min macOS 26.2. Bump = checkout tag → rerun → re-diff `src/mlx/ffi.zig` externs. Brew: webp ≥ 1.6.0.
 - **An MLX bump must not turn every proof tape red**: stamp the MLX build in the tape header, and on a different MLX drop a tape to a tolerance check against an f32 reference (as dsv41 `expectNoWorse` does) that asks for a re-record (`MLX_SERVE_TAPE_RECORD`).
 - **Linux/Windows CUDA**: build with `./scripts/build-linux.sh` / `scripts\build-windows.ps1`; MLX's JIT needs `CUDA_HOME`; custom MSL runs on Metal only. Kernels, per-device defaults, memory, measuring, and its rules (GPU-pool loads, graphs, kernel cache, matching MLX's bits): `docs/CUDA.md`.
-- Rebuild Jinja after `lib/jinja_cpp/*.cpp` changes: compile the 7 `.cpp` (`clang++ -std=c++17 -O2 -DNDEBUG -I .`) into `obj/` and `ar rcs libjinja.a obj/*.o`.
 
 ## Testing — TDD is mandatory
 
@@ -93,7 +92,7 @@ Hermetic suites: `zig build test -Dtest-filter="format corpus"`, `-Dslow-tests -
 - Commit messages and PR bodies carry no `Co-Authored-By` or generated-by line.
 - Inference thread is the SOLE mlx caller (even frees) — media gen posts to `gen_queue`, never a gpu mutex. Chat runs between gen steps (`Progress.boundary`), CPU-only stages on a worker (`gen_sse.offload`), the job's peak billed to admission (`gen_reserve_bytes`; per request via `GenRequest.peak_bytes` where the request moves it: a 1536 3D cascade vs 1024).
 - Concurrent requests batch-decode on pure-attention archs, the qwen3_5 family incl. `qwen3_5_moe`/`qwen4_exp` (`configBatchesDecode`) and llama.cpp GGUFs; `--max-concurrent` sizes the submit queue, not a decode gate; `--no-batched-decode` decodes one request at a time per model (deterministic greedy). A slot's verdict is a `BatchVerdict` reason (`[batched] slot serial: <reason>`, `/props` `batching`, `/v1/models` `batched_decode`, `decode_serial_total{reason}`). Slots joining mid-generation drain lazy pipeline state first.
-- A batched group past 1024 KV tokens attends PER SLOT (`perSlotBatchedAttn` / `slot_reads.perSlot`: own view, no pad/stack/array mask; causal + quantized-KV kernels eligible, with `.affine` 2048..32768-token fused reads using M5 Max/Ultra chunked GPU-descriptor split/merge `descBatchedAttn`). Below that, and on qwen4's QSA reads, the STACKED arm is capped by PADDING WASTE (`groupKeepCount`, `MAX_PAD_WASTE` 1.5, must stay < 2.0); longest slots fall to serial.
+- A batched group past 1024 KV tokens attends PER SLOT (`perSlotBatchedAttn` / `slot_reads.perSlot`: own view, no pad/stack/array mask; causal + quantized-KV kernels eligible, with `.affine` 2048..32768-token fused reads using M5 Max/Ultra chunked GPU-descriptor split/merge `descBatchedAttn`). Below 1024, NAX `qwen4_exp` (`head_dim == 256`) also attends per slot when no QSA mask is active; above the QSA budget, NAX dense-KV `qwen4_exp` `S=1` decode attends per slot via `qsaDecodeRowUsesBlocks` (gather floor 0, no stacked pad waste); remaining QSA mask reads and non-NAX stacked reads stay capped by PADDING WASTE (`groupKeepCount`, `MAX_PAD_WASTE` 1.5, must stay < 2.0); longest slots fall to serial.
 - A batched-decode guard that only runs at N=1 pins a shape that never ships: `MLX_SERVE_FORCE_BATCHED=1` at one slot still has `batch == 1` inside the forward (decode-attn-quant + fused QK-norm gates key on it). `tests/test_batched_equivalence.sh` runs a real two-stream arm; both kernels log `[batched] ... engaged (slots=N)`.
 - A cold prefill YIELDS to decode ticks at chunk boundaries (`scheduler.interleaveDecodeTick`, up to 8 ticks for a quarter of wall time, `interleaveTicksFor`) and narrows to 2048 while anyone decodes (`companyPrefillChunk`: a chunk boundary is the only yield point); bounds the GAP, not 4-way aggregate. Guard: `tests/test_prefill_interleave.sh`. The decode share DEFAULTS to 0.25 (`DEFAULT_DECODE_SHARE`; `--prefill-decode-share 0` = the old schedule). With a decode share, the same boundary also admits small pending requests (`admitSmallAtBoundary`: uncached tail at most one chunk, up to 4 per boundary within one decode share of wall time, never from a nested prefill) so a newcomer waits one chunk, not the whole prefill. Guard: `tests/test_boundary_admission.sh`.
 - A loopback request with `X-MLX-Priority: high` may bring a boundary tail up to `PRIORITY_MAX_TAIL` (8192), priced BEFORE it starts (`priorityCostNs` within `PriorityShare.roomNs`: what the outer has read less what it hosted), so a short prefill never hosts a long guest; a small newcomer waits for the guest. Guard: `tests/test_boundary_admission.sh`.
@@ -111,6 +110,13 @@ Hermetic suites: `zig build test -Dtest-filter="format corpus"`, `-Dslow-tests -
   per family; covers bf16 and 8-bit KV; measured at 1 row, few-row verify and prefill chunks, one user and a batch, greedy and
   sampled, short and long context, none slower; NAX-only tests skip off NAX; a non-NAX Mac measures it before merge.
 - **Code two plugins need belongs in the SDK** (recommendation): when a second plugin wants a block, kernel or helper, promote it to `sdk/blocks/` or `sdk/bases/blocks/` with both plugins' tests rather than copying it, and land a speed-up in `sdk/` first. A deliberate one-model change copies the block into the plugin, marked `//! copied_from: <sdk path>`: a debt to fold back.
+- **Core changes serve the tree**: a new ABI field, hook, kit API or `ModelTable` entry lands with its test and a user in
+  the tree or in [CommunityServe/plugins](https://github.com/CommunityServe/plugins) (linked in the PR, and actually
+  unblocked by it), and leaves every in-tree model's path and output unchanged; a changed default lands with
+  main-vs-branch numbers on an in-tree pack, on an M5 and a non-NAX Mac (out-of-tree numbers only beside them); no env
+  lever on a byte-identical path or to keep an old default alive. Work for a model in neither stays in its plugin;
+  owning scheduling, memory or an MLX runtime is an engine plugin ([docs/plugin-engine.md](docs/plugin-engine.md)),
+  never a change to the MLX engine.
 - **One feature, one PR**: UI + Zig in the same PR; split only genuinely unrelated features.
 
 ## Supported architectures
@@ -120,10 +126,8 @@ registry). Each plugin's `AGENTS.md` holds its rules, quirks, packs and oracles 
 name column below is the folder). With `--mlx-gguf` (opt-in, experimental) a GGUF that `sdk/quant/gguf/claim.zig`
 `servablePath` accepts (arch `qwen3(moe)`/`qwen35(moe)`/`qwen3next`/`qwen4exp`/`gemma3`/`gemma4`/`gpt-oss`/`lfm2(moe)`/
 `nemotron_h(_moe)`/`flint`/`muse-glimmer`/`deepseek41`/`inkling2_loop`, every tensor type known; a split set opens from its first
-shard) runs on the MLX path as the matching plugin; `--engine ds4|llama` still wins. Every other GGUF bypasses MLX → embedded engine by header
-(`engine_pick.preferredEngine`: antirez DSV4-Flash + the ds4-only archs `deepseek41`/`qwen4exp`/`glm-dsa`/`glm5-next`
-→ ds4, else llama.cpp); a SPLIT GGUF (`split.count` > 1) always → llama.cpp (ds4 `exit()`s on a missing shard). ds4
-DSpark arms with `--dspark` when a `-DSpark-` GGUF sits beside the model (`mtpDraftTokens() > 1`, not `hasMtp()`).
+shard) runs on the MLX path as the matching plugin; `--engine llama` still wins. Every other GGUF bypasses MLX →
+the embedded llama.cpp engine.
 
 | model_type | Plugin | Notes |
 |---|---|---|
@@ -148,8 +152,8 @@ DSpark arms with `--dspark` when a `-DSpark-` GGUF sits beside the model (`mtpDr
 | `d1`, `clef` | same | Typed decisions (`POST /v1/decisions`); d1-2B/Omni (LFM3) read set attention |
 | `qwen3_asr` | `qwen3_asr` | `/v1/audio/transcriptions` only, + the forced aligner (`qwen3_forced_aligner`) |
 | `nemotron_diarization` | `nemotron_diarization` | `diarized_json` speakers, run once over the whole clip |
-| `*.gguf` | engines | ds4 / llama.cpp (above); GGUF presence WINS over a stray config.json |
-| media | `flux2`, `krea`, `mage_flow`, `qwen_image`, `moss_image`, `ming_image`, `ltx`, `minimax_h3`, `minimax_h3_image`, `hunyuan3d`, `trellis2`, `pixal3d`, `idol`, `acestep`, `music3`, `stable_audio3`, `yue2`, `heartmula`, `qwen3_tts`, `kokoro`, `ming_tts` | Media plugins (`abi/media.zig`); configless packs are claimed from `model_index.json` / `pipeline.json` / `model_config.json` (`sdk/media/pack_claims.zig`) |
+| `*.gguf` | engines | llama.cpp (above); GGUF presence WINS over a stray config.json |
+| media | `flux2`, `krea`, `mage_flow`, `qwen_image`, `moss_image`, `ming_image`, `ltx`, `minimax_h3`, `minimax_h3_image`, `hunyuan3d`, `trellis2`, `pixal3d`, `idol`, `acestep`, `acemusic`, `music3`, `stable_audio3`, `yue2`, `heartmula`, `qwen3_tts`, `kokoro`, `ming_tts` | Media plugins (`abi/media.zig`); configless packs are claimed from `model_index.json` / `pipeline.json` / `model_config.json` (`sdk/media/pack_claims.zig`) |
 
 Models with `vision_config` but no vision weights disable vision. Embedded-engine detail: `docs/reference.md`.
 

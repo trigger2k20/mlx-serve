@@ -8,8 +8,7 @@ const json_text = @import("../util/json_text.zig");
 const plugin_config = @import("../../engines/mlx/plugin/config.zig");
 const abi = @import("../../abi/plugin.zig");
 const mlx_gguf = @import("../quant/gguf/claim.zig");
-const exl3 = @import("../quant/exl3/format.zig");
-const sushi_pack = @import("../../engines/mlx/load/sushi_adapt.zig");
+const glm_adapt = @import("../../engines/mlx/load/glm_adapt.zig");
 const modelopt_pack = @import("../quant/nvfp4/modelopt_pack.zig");
 const model_discovery = @import("../../host/registry/discovery.zig");
 const model_settings = @import("../../host/registry/model_settings.zig");
@@ -333,14 +332,14 @@ pub const ModelConfig = struct {
     indexer_head_dim: u32 = 0,
     indexer_budget: u32 = 0,
     indexer_compress_ratio: u32 = 0,
-    /// Routed experts in EXL3 (Sushi packs, `expert_quant` in config.json),
-    /// served by src/sdk/quant/exl3; null = the pack's own affine banks.
-    exl3: ?exl3.Spec = null,
     /// An NVIDIA ModelOpt checkpoint served as published (`modelopt_pack`).
     modelopt: bool = false,
     /// A GLM streaming pack (`expert_streaming`): the release's tensor names beside a bank its outside quant plugin
-    /// streams, the trunk moved as a Sushi pack's (`sushi_adapt.adapt`). Set by `parseConfig`.
+    /// streams, the trunk moved as ModelOpt's (`glm_adapt.adapt`). Set by `parseConfig`.
     expert_bank: bool = false,
+    /// The pack names `expert_quant`: its routed experts are EXL3 `trellis`/`suh`/`svh` leaves, which only the outside
+    /// quant plugin claiming the pack reads (its banks are keyed by the bound arrays).
+    expert_quant: bool = false,
     /// The TEXT config's own eos (its first entry): the n-gram hash's segment
     /// reset token, independent of the generation-time stop set.
     ngram_eos: u32 = 0,
@@ -504,6 +503,13 @@ pub const ModelConfig = struct {
     /// The bytes this model's load bills as resident (`committedTextBytes`): what the static sizers price beside the
     /// ceiling, never a live reading. Stamped at load.
     resident_bill: u64 = 0,
+    /// The bytes this model's own weight load added to MLX's active memory — the delta the load measures from
+    /// `live_before` to post-transformer, never a process-wide read, so a second resident model cannot leak in.
+    /// Stamped once at load so the prefill pin is a reload-stable live fact instead of the static bill's worst case
+    /// (the #1651 regression). 0 = no reading yet (a test, a headless path, or the pre-weights pin); the sizers then
+    /// fall back to `resident_bill`. The window can bill init-live allocations that are not the pack's weights, so
+    /// the sizers clamp it at `resident_bill` — a measured resident only ever widens the pin, never narrows it.
+    measured_resident: u64 = 0,
     /// A hash of the model's whole `model-settings.json` entry (`applyModelSettings`): part of its load key.
     settings_key: u64 = 0,
 
@@ -520,6 +526,9 @@ pub const ModelConfig = struct {
     mtp_greedy_tail_override: ?bool = null,
     /// null = off (the route changes numerics).
     int8_prefill_override: ?bool = null,
+    qwen4_w8a8_override: ?model_settings.Qwen4Mode = null,
+    /// The load declined its plugin's accelerators, which did not fit (`"accel":false` in the load settings).
+    accel_declined: bool = false,
     /// LOSSY MXFP8 copy of a dense head; null = `--lm-head-mxfp8`, else the integrated-CUDA default.
     lm_head_mxfp8_override: ?bool = null,
     /// The model's `ane` setting: serve it on the Neural Engine; null follows `--ane`.
@@ -560,6 +569,11 @@ pub const ModelConfig = struct {
     /// share as `pinned_prefill_chunk` (which it then is); `cappedPrefillChunk` returns it uncapped and each prompt is
     /// cut as the model says (`passPrefillChunk`). 0 = the engine's ladder and its cap.
     pass_rows: u32 = 0,
+    /// R's boot terms (`engines/mlx/repro.inputsDigest`), hashed once a load for the per-request `[repro]` line.
+    repro_inputs: u64 = 0,
+    /// Prompt length in tokens from which `--kv-attn-mode auto` engages packed KV reads on verify widths (`rows > 1`),
+    /// declared by the serving plugin at load (`CacheHooks.kv_attn_auto_crossover`); null = host default.
+    kv_attn_auto_crossover: ?usize = null,
 
     // Stop tokens (populated from config.json)
     eos_token_ids: [8]u32 = @splat(0),
@@ -1300,6 +1314,16 @@ pub const ModelConfig = struct {
         return if (self.plugin) |b| b.parsed.caps else self.legacy.caps;
     }
 
+    /// The resident a sizer bills: the measured delta where it is lower, the static bill elsewhere — and the
+    /// static bill when no measurement exists. Both sizers (chunk pin, context limit) must bill the SAME
+    /// resident, or a widened chunk's reserve pairs with the static figure and the re-decided context
+    /// shrinks (#1694).
+    pub fn sizedResident(self: *const ModelConfig) u64 {
+        if (self.measured_resident == 0) return self.resident_bill;
+        if (self.resident_bill == 0) return self.measured_resident;
+        return @min(self.measured_resident, self.resident_bill);
+    }
+
     /// True when the full-attention layers are Multi-head Latent Attention
     /// (compressed KV latent + low-rank Q), not plain GQA projections.
     pub fn isMla(self: *const ModelConfig) bool {
@@ -1752,7 +1776,7 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         break :blk try reader_state.interface.allocRemaining(allocator, .limited(10 * 1024 * 1024));
     };
     defer allocator.free(raw);
-    const content = try json_text.quoteInfinity(allocator, raw);
+    const content = try json_text.quoteNonFinite(allocator, raw);
     defer allocator.free(content);
 
     // The pack's per-model `config_overrides` land before both parses, so the window the plugin's rope builds, the
@@ -1929,6 +1953,8 @@ fn parseConfigWith(io: std.Io, allocator: std.mem.Allocator, model_dir: []const 
         log.info("[vision] EmbeddingGemma 2 processors: {d} soft tokens per image, {d} per video frame, at most {d} frames\n", .{ config.gv_image_tokens, config.gv_video_tokens, config.gv_video_frames });
     }
 
+    // An outside plugin that asks for the legacy parse still runs its own towers, as every plugin with media hooks does.
+    if (binding) |b| if (b.outside) plugin_config.applyMedia(&config, b.table, &b.parsed);
     config.plugin = binding;
     return stamped(config, &per_model);
 }
@@ -2457,12 +2483,6 @@ fn parseEmbeddingGemma2Geometry(cfg_obj: std.json.ObjectMap, config: *ModelConfi
     }
 }
 
-/// A Sushi pack's `expert_quant` makes its routed experts EXL3 banks.
-fn parseSushiExperts(root: std.json.ObjectMap, config: *ModelConfig) !void {
-    if (jsonField(root, "expert_quant") == null) return;
-    config.exl3 = try exl3.parse(root, config.num_experts_per_tok);
-}
-
 pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !ModelConfig {
     // The launch-time overrides apply to EVERY parse (primary load, on-demand
     // load, discovery stubs), so the advertised context and the loaded model
@@ -2472,10 +2492,11 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
     } else null;
     defer if (merged) |m| allocator.free(m);
 
-    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, merged orelse content, .{});
-    defer parsed.deinit();
+    var parse_arena = std.heap.ArenaAllocator.init(allocator);
+    defer parse_arena.deinit();
+    const val = try json_text.parseValue(parse_arena.allocator(), merged orelse content);
 
-    const outer = try jsonValue(.object, parsed.value);
+    const outer = try jsonValue(.object, val);
     const root = qwenAsrThinker(outer) orelse outer;
     var config = ModelConfig{};
 
@@ -3158,9 +3179,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             if (config.num_eos_tokens == 0) config.addEosToken(config.ngram_eos);
         }
         try validateQwen4Config(&config);
-        if (jsonField(root, "expert_quant") != null) {
-            config.exl3 = try exl3.parse(root, config.num_experts_per_tok);
-        }
+        config.expert_quant = jsonField(root, "expert_quant") != null;
     } else if (std.mem.eql(u8, model_type, "qwen3_moe") or
         std.mem.eql(u8, model_type, "qwen3_moe_text"))
     {
@@ -3411,7 +3430,6 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
                 config.qv_patch == 0 or config.qv_merge == 0 or config.qv_temporal_patch == 0 or
                 config.qv_out_hidden != config.hidden_size) return error.InvalidConfigField;
         }
-        try parseSushiExperts(root, &config);
     } else if (std.mem.eql(u8, model_type, "bailing_hybrid")) {
         // inclusionAI Ling 3.0 (bailing_hybrid; BailingMoeV3ForCausalLM). A
         // KDA + MLA hybrid MoE: three Kimi-Delta-Attention linear layers for
@@ -4236,10 +4254,7 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !M
             }
         }
     } else if (std.mem.eql(u8, model_type, "deepseek_v4")) {
-        // MLX-format DSV4 is not supported in this build. Users should load
-        // the GGUF checkpoint via the ds4 engine (`*.gguf` early-branch in
-        // main.zig / Swift app). Fall through to the unknown-arch error
-        // path so the failure message points at the right thing.
+        // MLX-format DSV4 is not served by this legacy table: refuse by name.
         return error.UnsupportedDsv4MlxFormat;
     } else if (std.mem.eql(u8, model_type, "bert")) {
         config.model_type = "bert";
@@ -4626,14 +4641,6 @@ pub const Owners = weights_load.Owners;
 
 pub const indexOwners = weights_load.indexOwners;
 
-/// Sushi's EXL3 expert banks run on its Metal kernels only: without them (CUDA) the pack is
-/// refused by name before any weight loads.
-fn admitExl3Backend(config: *const ModelConfig, metal: bool) !void {
-    if (config.exl3 == null or metal) return;
-    log.err("this Sushi pack's EXL3 experts run on Metal kernels only; this backend cannot serve it\n", .{});
-    return error.Exl3NeedsMetal;
-}
-
 /// A tensor worker never runs the MTP head or the towers, but holds its slice of DeepSeek-V4.1's DSpark stages when
 /// they split (`Shard.stages`).
 const TensorWorker = struct {
@@ -4862,7 +4869,6 @@ fn pluginTensorNocache(config: *const ModelConfig) bool {
 
 /// The text model's weights for `config`.
 pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []const u8, config: *ModelConfig, load_vision: bool) !Weights {
-    try admitExl3Backend(config, mlx.metalKernelsAvailable());
     var gguf_weights = Weights.init(allocator);
     errdefer gguf_weights.deinit();
     if (try mlx_gguf.loadWeights(io, allocator, model_dir, &gguf_weights.map)) {
@@ -4914,20 +4920,18 @@ pub fn loadModelWeights(io: std.Io, allocator: std.mem.Allocator, model_dir: []c
         defer _ = mlx.mlx_stream_free(s);
         try resolveAndFoldQwen4Norms(config, &weights, s, model_dir);
     }
-    if (config.exl3 != null or config.modelopt or config.expert_bank) {
+    if (config.modelopt or config.expert_bank) {
         const s = mlx.mlx_default_cpu_stream_new();
         defer _ = mlx.mlx_stream_free(s);
-        try sushi_pack.adapt(config, &weights, s);
+        try glm_adapt.adapt(config, &weights, s);
     } else if (config.plugin) |b| {
-        // A served pack carries the Sushi and ModelOpt marks in its plugin's
-        // facts, not the engine config the driver hands this function; GLM's
-        // pack ships HF names the trunk cannot read without the adapter.
-        const layout = b.parsed.weights.quant_layout.slice();
-        if (std.mem.eql(u8, layout, "exl3") or std.mem.eql(u8, layout, "modelopt")) {
-            if (std.mem.eql(u8, layout, "modelopt")) config.modelopt = true;
+        // A served pack carries the ModelOpt mark in its plugin's facts, not the engine config the driver hands this
+        // function; GLM's pack ships HF names the trunk cannot read without the adapter.
+        if (std.mem.eql(u8, b.parsed.weights.quant_layout.slice(), "modelopt")) {
+            config.modelopt = true;
             const s = mlx.mlx_default_cpu_stream_new();
             defer _ = mlx.mlx_stream_free(s);
-            try sushi_pack.adapt(config, &weights, s);
+            try glm_adapt.adapt(config, &weights, s);
         }
     }
     return weights;
@@ -5638,7 +5642,7 @@ test "loadWeights sheds a retired quant pair the index adopted, in both director
         // (a modelopt NVFP4 pack does): the named pair stays; the packed
         // shard's unnamed leaves retire.
         .{ .packed_shard = "model-aaa.safetensors", .dense = "model-dense.safetensors", .owner = "model-dense.safetensors", .keep_pair = true, .keep_dtype = .bfloat16, .index_pair = true, .dense_pair = true },
-        // The PACKED shard owns the key (a Sushi stale bf16 twin): the packed
+        // The PACKED shard owns the key (a stale bf16 twin): the packed
         // copy wins and keeps its pair; the dense copy is the foreign one.
         .{ .packed_shard = "model-dense.safetensors", .dense = "model-aaa.safetensors", .owner = "model-dense.safetensors", .keep_pair = true, .keep_dtype = .uint32 },
     };
@@ -5677,11 +5681,11 @@ test "loadWeights sheds a retired quant pair the index adopted, in both director
     }
 }
 
-test "loadWeights keeps a retired pair whose adopted copy is packed (a Sushi stale bf16 twin)" {
+test "loadWeights keeps a retired pair whose adopted copy is packed (a stale bf16 twin)" {
     if (std.fs.path.sep == '\\') return error.SkipZigTest; // the dir path below is POSIX
-    // The inverse of the GLM fork (MiMo-V2.6-Flash-Sushi): the source shard
-    // still carries a bf16 copy beside the affine triple, and the index names
-    // the AFFINE shard. The packed replacement wins the key and keeps its pair.
+    // The source shard still carries a bf16 copy beside the affine triple, and
+    // the index names the AFFINE shard. The packed replacement wins the key and
+    // keeps its pair.
     const io = std.testing.io;
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -5733,7 +5737,7 @@ test "loadWeights keeps a key an out-of-place index entry names, when only one s
 
 test "loadWeights places an index-named weight over a packed copy with different shapes" {
     if (std.fs.path.sep == '\\') return error.SkipZigTest; // the dir path below is POSIX
-    // GLM-5.3-Flash-Sushi-2bpw: the index names an EXPANDED o_proj (4096x16384
+    // The index names an EXPANDED o_proj (4096x16384
     // BF16) in its own shard while the trunk still carries the packed one
     // (4096x2560) with unnamed scales. The load opens shards in directory order,
     // so the packed copy may place first; the naming shard's copy must win —
@@ -6709,23 +6713,6 @@ test "ModelConfig: glm5_next refuses what it does not serve, by name" {
         try testing.expectError(error.UnsupportedGlm5Config, parseConfigFromJson(testing.allocator, body));
     }
     try testing.expectError(error.UnsupportedGlm5Config, parseConfigFromJson(testing.allocator, "{\"model_type\": \"glm5_next_text\", \"num_hidden_layers\": 2, \"kv_lora_rank\": 64, \"qk_rope_head_dim\": 64}"));
-}
-
-test "admitExl3Backend: a Sushi EXL3 pack is refused by name where Metal kernels are missing" {
-    const eq = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"mcg\",\"window\":14},";
-    const sushi = try parseConfigFromJson(testing.allocator, eq ++ glm5_next_pack_json[1..]);
-    const plain = try parseConfigFromJson(testing.allocator, glm5_next_pack_json);
-    try testing.expectError(error.Exl3NeedsMetal, admitExl3Backend(&sushi, false));
-    try admitExl3Backend(&sushi, true);
-    try admitExl3Backend(&plain, false);
-}
-
-test "ModelConfig: a Sushi pack's expert_quant selects EXL3 experts on glm5_next" {
-    const eq = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2.5,\"codebook\":\"mcg\",\"window\":14},";
-    const glm = try parseConfigFromJson(testing.allocator, eq ++ glm5_next_pack_json[1..]);
-    try testing.expectEqual(@as(u32, 40), glm.exl3.?.rate.n);
-    try testing.expectEqual(exl3.Window.w14, glm.exl3.?.window);
-    try testing.expect((try parseConfigFromJson(testing.allocator, glm5_next_pack_json)).exl3 == null);
 }
 
 test "indexOwners: the index names the shard a duplicated tensor loads from, an absent shard claims nothing" {
@@ -9133,6 +9120,11 @@ test "parseConfig: a config.json with Python's bare Infinity (mlx-lm's Nemotron-
     try testing.expectEqual(std.math.inf(f32), cfg.time_step_max);
 }
 
+test "parseConfigFromJson: sanitizes bare Infinity and NaN" {
+    const cfg = try parseConfigFromJson(testing.allocator, "{\"model_type\":\"nemotron_h\",\"time_step_limit\":[0.0,Infinity],\"extra\":NaN}");
+    try testing.expectEqual(std.math.inf(f32), cfg.time_step_max);
+}
+
 test "nemotron_h: time_step_limit accepts only numeric bounds and positive infinity" {
     const prefix = "{\"model_type\":\"nemotron_h\",\"time_step_limit\":[0,";
     inline for (.{ "{\"__float__\":\"Infinity\"}", "\"Infinity\"" }) |bound| {
@@ -9366,17 +9358,6 @@ test "parseConfigFromJson: qwen4_exp YaRN rope_parameters extends 262144 to 1048
     // 12 layers × 2 kv heads × (K+V) × 256 dims × 2 bytes = 24 KiB per token.
     try testing.expectEqual(@as(u32, 12), c.attnCacheLayerCount());
     try testing.expectEqual(@as(u64, 24_576), c.kvBytesPerToken());
-}
-
-test "parseConfigFromJson: a Sushi qwen4_exp pack's expert_quant selects EXL3 banks" {
-    const eq = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mcg\",\"window\":15},";
-    const c = try parseConfigFromJson(testing.allocator, eq ++ QWEN4_SHIPPED[1..]);
-    try testing.expect(c.exl3 != null);
-    try testing.expectEqual(@as(u32, 32), c.exl3.?.rate.n);
-    try testing.expectEqual(exl3.Codebook.mcg, c.exl3.?.codebook);
-    try testing.expect((try parseConfigFromJson(testing.allocator, QWEN4_SHIPPED)).exl3 == null);
-    const bad = "{\"expert_quant\":{\"format\":\"exl3\",\"k\":2,\"codebook\":\"mul2\"},";
-    try testing.expectError(error.ExpertLayoutUnsupported, parseConfigFromJson(testing.allocator, bad ++ QWEN4_SHIPPED[1..]));
 }
 
 test "parseConfigFromJson: the shipped (unscaled) qwen4_exp config is untouched" {

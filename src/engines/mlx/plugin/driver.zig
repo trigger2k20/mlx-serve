@@ -50,8 +50,9 @@ const Transformer = transformer_mod.Transformer;
 const ModelConfig = model.ModelConfig;
 const Array = mlx.mlx_array;
 
-/// A finished slot's sequence (`Bound.seqs`).
-pub const Seq = struct { slot: u32 = 0, tokens: std.ArrayList(u32) = .empty, at: u64 = 0 };
+/// A finished slot's sequence (`Bound.seqs`). `retained` is true while the plugin still holds GPU state for `slot`
+/// awaiting adoption (`Forward.adopt_slot`); eviction or adoption transfers/releases it.
+pub const Seq = struct { slot: u32 = 0, tokens: std.ArrayList(u32) = .empty, at: u64 = 0, retained: bool = false };
 
 /// A loaded plugin model behind a `Transformer` shell (`Transformer.plugin`).
 pub const Bound = struct {
@@ -71,11 +72,28 @@ pub const Bound = struct {
     /// What a native drafter's rounds cost here, timed once after the load (`rounds.Timing`); null until then, and
     /// for good where the timing request (`ladder_asked`) could not time them: the drafter stays off.
     ladder: ?rounds.Ladder = null,
+    /// The cells an interrupted timing request left priced: the next idle request resumes the sweep from them.
+    timing: ?rounds.Timing = null,
     ladder_asked: bool = false,
     /// Each layer's kind (`CacheHooks.layout`), `.full` past the layout or without one.
     kinds: [128]abi.LayerKind = @splat(.full),
     /// Pipeline-parallel rank 0's handle on its workers (`ModelTable.dist`); null when standalone or on a worker.
     dist_peer: ?*distributed.Peer = null,
+
+    /// True while `slot`'s plugin GPU state is retained in `seqs` for `adoptFor`.
+    pub fn isRetainedSlot(b: *const Bound, slot: u32) bool {
+        if (slot == 0) return false;
+        for (b.seqs) |q| if (q.retained and q.slot == slot) return true;
+        return false;
+    }
+
+    /// Marks `slot` as no longer owned by `seqs` once another slot adopts its GPU state.
+    pub fn clearRetainedSlot(b: *Bound, slot: u32) void {
+        if (slot == 0) return;
+        for (&b.seqs) |*q| if (q.slot == slot) {
+            q.retained = false;
+        };
+    }
 
     /// A layer holding recurrent state a batched tick merges.
     pub fn recurrentAt(b: *const Bound, layer: usize) bool {
@@ -136,13 +154,15 @@ fn headMxfp8Setting(config: *const ModelConfig) ?bool {
 }
 
 /// `LoadCtx.settings_json`: the load settings stated for this model (a plugin that serves them reads them): the lossy
-/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts` and the model's `ctx_size`. `buf` holds 128 bytes.
+/// `lm_head_mxfp8`, the `mtp` head, the lossy `int8_prefill`, `stream_experts`, the model's `ctx_size` and a declined accelerator. `buf` holds 256 bytes.
 pub fn loadSettings(buf: []u8, config: *const ModelConfig) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     w.writeByte('{') catch unreachable;
     if (headMxfp8Setting(config)) |on| w.print("\"lm_head_mxfp8\":{s}", .{if (on) "true" else "false"}) catch unreachable;
     if (config.mtp_override) |on| w.print("{s}\"mtp\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
     if (config.int8_prefill_override) |on| w.print("{s}\"int8_prefill\":{s}", .{ if (w.end > 1) "," else "", if (on) "true" else "false" }) catch unreachable;
+    if (config.qwen4_w8a8_override) |mode| w.print("{s}\"qwen4_w8a8\":\"{s}\"", .{ if (w.end > 1) "," else "", @tagName(mode) }) catch unreachable;
+    if (config.accel_declined) w.print("{s}\"accel\":false", .{if (w.end > 1) "," else ""}) catch unreachable;
     if (config.stream_experts_override) |st| {
         if (w.end > 1) w.writeByte(',') catch unreachable;
         switch (st) {
@@ -1120,7 +1140,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
     var why: abi.Verdict = .{};
     // A placeholder only the tokenizer names (RADIO's `<image>`) comes from the engine config, which read it.
     if (b.parsed.caps.images and b.parsed.placeholder_ids.image == 0) b.parsed.placeholder_ids.image = config.image_token_id;
-    var settings_buf: [128]u8 = undefined;
+    var settings_buf: [256]u8 = undefined;
     const ceiling = @import("../../../host/registry/memory_ceiling.zig").staticGpuMemoryCeiling();
     // A streamed bank's calibration applies only under this server's key; a key that cannot be read is none.
     const fit_key: ?[]u8 = if (b.parsed.caps.streamed_weights) @import("fit_key.zig").hostKey(a, io, fs.root, config, &dir) catch null else null;
@@ -1144,7 +1164,7 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
         .span = if (config.dist_span != null) &abi_span else null,
         .stream = .{ .ctx = s.ctx },
         .stream_kind = .of(mlx.streamIsGpu(s)),
-        .host = @import("../../../host/host_table.zig").get(),
+        .host = @import("../../../sdk/host_process.zig").process() catch null,
         .weights = if (lend) &src else null,
         .stream_room = streamRoom(config),
         .stream_room_decode = streamRoomDecode(config),
@@ -1179,10 +1199,12 @@ fn loadTensors(io: std.Io, a: std.mem.Allocator, config: *ModelConfig, model_dir
             return error.ContextUnservable;
         }
     }
+    config.kv_attn_auto_crossover = b.table.cache.kvAttnAutoCrossover(&b.parsed);
     var xfm = try moduleShell(a, config.*, s);
     errdefer xfm.deinit();
     xfm.cache.deinit();
     xfm.cache = try KVCache.init(a, config.num_hidden_layers);
+    xfm.cache.split_prefix_enabled = config.indexer_budget > 0;
     // A drafter embedding through the trunk's table re-applies its scale (`Transformer.emb_scale`, freed by deinit).
     // bf16, as the legacy load builds it: an f32 scalar promotes every bf16 row it multiplies.
     if (b.parsed.spec.embed_scale > 0) xfm.emb_scale = bf16Scalar(b.parsed.spec.embed_scale, s);
@@ -1343,7 +1365,7 @@ pub fn evalEvery(cfg: *const ModelConfig, positions: Positions, rows: u32, total
 }
 
 fn slotFor(xfm: *const Transformer, ctx: *const ForwardCtx) cache_ops.Slot {
-    return .{ .kv = ctx.cache, .ssm = ctx.ssm_entries orelse &.{}, .packed_reads = ctx.kv_attn_fused, .batched_append = xfm.batched_kv_append_override orelse true, .checkpoints = ctx.cp_sink };
+    return .{ .kv = ctx.cache, .ssm = ctx.ssm_entries orelse &.{}, .packed_reads = ctx.kv_attn_fused, .packed_verify = ctx.kv_attn_verify_fused, .batched_append = xfm.batched_kv_append_override orelse true, .checkpoints = ctx.cp_sink };
 }
 
 fn freeOut(out: *const abi.ForwardOut, captured: []const abi.Array) void {
@@ -1403,8 +1425,12 @@ const Ablated = struct {
         return &self.abl;
     }
 
+    /// Idempotent: safe on a table that was never built and on a second call.
     fn deinit(self: *Ablated) void {
-        if (self.abl.directions.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = self.abl.directions.ctx });
+        if (self.abl.directions.ctx) |ctx| {
+            _ = mlx.mlx_array_free(.{ .ctx = ctx });
+            self.abl.directions = .{};
+        }
     }
 };
 
@@ -1540,27 +1566,52 @@ fn forwardDistTensor(
     }
 }
 
-/// `forwardWith` for a served model: logits `[1, rows, vocab]` as the legacy forward returns them (the final-normed
-/// hidden instead under `skip_lm_head`), with the capture targets `ctx` names filled.
-pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array) !Array {
+/// One row's built `Forward` plus the bookkeeping its settle needs. `forward` builds one;
+/// `forwardPrefillGroup` builds one per row through the same code, so a group row is exactly the
+/// solo forward for that slot — a field added here reaches both paths at once.
+const RowBuild = struct {
+    f: abi.Forward = .{ .mode = .decode, .rows = 0, .tokens = .{} },
+    rows: u32 = 0,
+    base: usize = 0,
+    head: bool = false,
+    drops: bool = false,
+    module: bool = false,
+    adopted: u32 = 0,
+    angles: Array = .{},
+    slot_ids: [1]u32 = undefined,
+    positions: [1]u32 = undefined,
+    handles: [1]abi.Handle = undefined,
+    /// The cache slot itself: its handle is `@ptrCast(self)`, so it must live in the row
+    /// (a buildRow local would dangle by the time the table reads it).
+    slot: cache_ops.Slot = undefined,
+    offload: ?abi.Offload = null,
+    captured: [64]abi.Array = undefined,
+    n_captured: usize = 0,
+    /// This row's own ablation table (group rows each carry one slot, so each needs a one-row
+    /// table — a shared multi-row table would misindex every member after the first).
+    ablated: Ablated = .{},
+};
+
+/// Builds `row`'s `Forward` for `ctx` over `token_ids` (shape `[1, rows]`, checked by the caller),
+/// exactly as `forward` builds its one row. `progress_allowed` is false on the group path: the
+/// prompt-progress pointer is per-solo-forward accounting, and a group call has no single reader.
+/// Does not clear `ctx.adopt_slot` (recorded in `row.adopted`); callers clear once every row built.
+fn buildRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array, ablation: ?*const abi.Ablation, progress_allowed: bool, row: *RowBuild) !void {
     if (unservedFeature(xfm, ctx)) |what| {
         log.err("[plugin] {s}: {s} is not served on the plugin path yet\n", .{ b.table.name.slice(), what });
         return error.PluginForwardUnsupported;
     }
     const sh = mlx.getShape(token_ids);
-    if (sh.len != 2) return error.PluginForwardUnsupported;
     const rows: u32 = @intCast(sh[1]);
-    if (xfm.embedding_mode and (sh[0] > 1 or ctx.key_pad_mask != null)) return forwardEncoderBatch(xfm, b, ctx, token_ids);
-    if (sh[0] != 1) return error.PluginForwardUnsupported;
-    var slot = slotFor(xfm, ctx);
-    const handles = [_]abi.Handle{slot.handle()};
-    const slot_ids = [_]u32{settle.slotId(b, ctx)};
+    row.slot = slotFor(xfm, ctx);
+    row.handles = .{row.slot.handle()};
+    row.slot_ids = .{settle.slotId(b, ctx)};
     const base: usize = if (b.positions == .kv_step) ctx.cache.step else ctx.moe_seq_offset.*;
-    const angles = try mropeAngles(xfm, ctx, base, rows);
-    const pos = [_]u32{ropePosition(ctx, base, angles.ctx != null)};
-    defer if (angles.ctx != null) {
-        _ = mlx.mlx_array_free(angles);
+    row.angles = try mropeAngles(xfm, ctx, base, rows);
+    errdefer if (row.angles.ctx != null) {
+        _ = mlx.mlx_array_free(row.angles);
     };
+    row.positions = .{ropePosition(ctx, base, row.angles.ctx != null)};
     // A capturing forward leaves each recurrent row's state for the partial-accept rollback (`Ctx.capture_spec`).
     const capture = ctx.capture_ssm_seq and ctx.ssm_entries != null;
     const head = !(ctx.skip_lm_head or xfm.embedding_mode);
@@ -1570,18 +1621,21 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
     // A prompt forward read at most at its last row asks a `Caps.prompt_last_row` model for that row alone.
     const last_row = module or (ctx.last_row_logits and (if (xfm.config.plugin) |pb| pb.parsed.caps.prompt_last_row else false));
     const ids: []const u32 = if (ctx.capture_layers) |cl| cl.ids else &.{};
-    var captured: [64]abi.Array = undefined;
-    if (ids.len > captured.len) return error.PluginForwardUnsupported;
-    @memset(captured[0..ids.len], .{});
+    if (ids.len > row.captured.len) return error.PluginForwardUnsupported;
+    @memset(row.captured[0..ids.len], .{});
+    row.n_captured = ids.len;
     const mode: abi.Mode = if (capture) .verify else if (rows == 1) .decode else if (ctx.spec_verify) .verify else .prefill;
     // The ANE prefill programs (`--ane-prefill`) serve prompt chunks only.
-    const offload: ?abi.Offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
-    var ablated: Ablated = .{};
-    defer ablated.deinit();
-    const ablation = try ablated.init(&.{ctx});
+    row.offload = if (mode == .prefill and xfm.ane_prefill != null) xfm.aneOffload() else null;
     const want_hidden = !head or ctx.capture_hidden != null or ctx.capture_hidden_all != null;
     const drop_logits = head and ctx.no_logits and module and !capture and !ctx.spec_verify and !want_hidden;
-    const f: abi.Forward = .{
+    row.*.rows = rows;
+    row.base = base;
+    row.head = head;
+    row.drops = drop_logits;
+    row.module = module;
+    row.adopted = if (ctx.prefill) ctx.adopt_slot else 0;
+    row.f = .{
         .mode = mode,
         .row_exact = xfm.config.dflash_bound,
         .logits = if (!head or drop_logits) .none else if (last_row and !capture and !ctx.spec_verify) .last_row else .all_rows,
@@ -1589,17 +1643,17 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .rows = rows,
         .tokens = .{},
         .ids = .{ .ctx = token_ids.ctx },
-        .slots = .of(&slot_ids),
-        .positions = .of(&pos),
-        .caches = .of(&handles),
+        .slots = .of(&row.slot_ids),
+        .positions = .of(&row.positions),
+        .caches = .of(&row.handles),
         .capture_layers = .of(ids),
         .defer_host = ctx.ple_defer,
         .media = .{ .ctx = if (ctx.vision_embeddings) |ve| ve.ctx else null },
         .media_offset = @intCast(ctx.vision_splice_offset),
-        .mrope = .{ .ctx = angles.ctx },
+        .mrope = .{ .ctx = row.angles.ctx },
         .cache_ops = &cache_ops.ops,
         .eval_every = evalEvery(&xfm.config, b.positions, rows, base + rows, ctx.cache.config.scheme != .off),
-        .offload = if (offload) |*o| o else null,
+        .offload = if (row.offload) |*o| o else null,
         .tree = if (ctx.tree) |t| .{
             .table = .{ .ctx = t.parents.ctx },
             .depth = .{ .ctx = t.attn.depth.ctx },
@@ -1609,47 +1663,35 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         .pipeline_every = ctx.pipeline_build,
         .mask_add = .{ .ctx = if (ctx.prefill_mask_add) |m| m.ctx else null },
         .embeds = .{ .ctx = if (ctx.step_embeds) |e| e.ctx else null },
-        .progress = if (mode != .prefill) null else if (ctx.prefill_progress) |p| &p.raw else null,
+        .progress = if (!progress_allowed or mode != .prefill) null else if (ctx.prefill_progress) |p| &p.raw else null,
         .ablation = ablation,
         .prompt_spans = if (mode == .prefill) .of(ctx.prompt_spans) else .{},
         .ssm_checkpoints = if (mode == .prefill) .of(ctx.ssm_cp_positions) else .{},
         .prefill = ctx.prefill,
-        .adopt_slot = if (ctx.prefill) ctx.adopt_slot else 0,
+        .adopt_slot = row.adopted,
         .adopt_len = if (ctx.prefill) ctx.adopt_len else 0,
         .adapter_id = ctx.adapter_id,
     };
-    if (ctx.prefill) ctx.adopt_slot = 0;
-    var out: abi.ForwardOut = .{ .captured = &captured };
-    if (b.dist_peer) |peer| {
-        intree.enter(ctx);
-        defer intree.leave();
-        if (peer.mode == .tensor) {
-            try forwardDistTensor(xfm.allocator, b.table, b.model, &f, token_ids, base, peer, &out, captured[0..ids.len], xfm.s);
-        } else if (plugin_config.tableDist(b.table)) |dist| {
-            try forwardDistPipeline(b.table, b.model, dist, &f, base, peer, &out, captured[0..ids.len]);
-        } else {
-            return error.DistArchUnsupported;
-        }
-    } else {
-        intree.enter(ctx);
-        const v = b.table.forward(b.model, &f, &out);
-        intree.leave();
-        if (!v.isOk()) {
-            freeOut(&out, captured[0..ids.len]);
-            log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
-            // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
-            return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
-        }
-    }
+}
+
+/// Settles one built row after a successful call wrote `out`: retained-slot release, step advance,
+/// captures, and the logits reshape — what `forward` returns for that row, owned by the caller.
+/// On error the row's own logits/hidden are freed here; rows not yet settled stay the caller's to free.
+fn settleRow(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, row: *RowBuild, out: *abi.ForwardOut) !Array {
+    if (row.adopted != 0) b.clearRetainedSlot(row.adopted);
     // A `.kv_step` slot advances it too, as the legacy layered forward did: MiMo's MTP rollback truncates from it.
-    ctx.moe_seq_offset.* += rows;
-    if (module) ctx.cache.step += rows;
-    if (f.defer_host) ctx.plugin_owed = out.owed;
+    ctx.moe_seq_offset.* += row.rows;
+    if (row.module) ctx.cache.step += row.rows;
+    if (row.f.defer_host) ctx.plugin_owed = out.owed;
     const hidden: Array = .{ .ctx = out.hidden.ctx };
     defer if (hidden.ctx != null) {
         _ = mlx.mlx_array_free(hidden);
     };
-    if (ctx.capture_layers) |cl| for (cl.out, captured[0..ids.len]) |*dst, x| {
+    const logits: Array = .{ .ctx = out.logits.ctx };
+    defer if (logits.ctx != null) {
+        _ = mlx.mlx_array_free(logits);
+    };
+    if (ctx.capture_layers) |cl| for (cl.out, row.captured[0..row.n_captured]) |*dst, x| {
         _ = mlx.mlx_array_set(dst, .{ .ctx = x.ctx });
         _ = mlx.mlx_array_free(.{ .ctx = x.ctx });
     };
@@ -1661,7 +1703,7 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         _ = mlx.mlx_array_free(last);
     }
     if (ctx.capture_hidden_all) |target| _ = mlx.mlx_array_set(target, hidden);
-    if (!head) {
+    if (!row.head) {
         // An `.ok` that wrote no hidden rows is a plugin that serves none: fail here, not as an empty array downstream.
         if (hidden.ctx == null) {
             log.err("[plugin] {s}: forward returned no hidden rows\n", .{b.table.name.slice()});
@@ -1671,16 +1713,124 @@ pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array)
         _ = mlx.mlx_array_set(&h, hidden);
         return h;
     }
-    if (drop_logits) {
-        if (out.logits.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
-        return mlx.mlx_array_new();
-    }
-    const logits: Array = .{ .ctx = out.logits.ctx };
-    defer _ = mlx.mlx_array_free(logits);
+    if (row.drops) return mlx.mlx_array_new();
     var shaped = mlx.mlx_array_new();
-    const out_rows: c_int = if (f.logits == .last_row) 1 else @intCast(rows);
+    const out_rows: c_int = if (row.f.logits == .last_row) 1 else @intCast(row.rows);
     try mlx.check(mlx.mlx_reshape(&shaped, logits, &[_]c_int{ 1, out_rows, -1 }, 3, xfm.s));
     return shaped;
+}
+
+/// `forwardWith` for a served model: logits `[1, rows, vocab]` as the legacy forward returns them (the final-normed
+/// hidden instead under `skip_lm_head`), with the capture targets `ctx` names filled.
+pub fn forward(xfm: *Transformer, b: *Bound, ctx: *ForwardCtx, token_ids: Array) !Array {
+    if (unservedFeature(xfm, ctx)) |what| {
+        log.err("[plugin] {s}: {s} is not served on the plugin path yet\n", .{ b.table.name.slice(), what });
+        return error.PluginForwardUnsupported;
+    }
+    const sh = mlx.getShape(token_ids);
+    if (sh.len != 2) return error.PluginForwardUnsupported;
+    if (xfm.embedding_mode and (sh[0] > 1 or ctx.key_pad_mask != null)) return forwardEncoderBatch(xfm, b, ctx, token_ids);
+    if (sh[0] != 1) return error.PluginForwardUnsupported;
+    var ablated: Ablated = .{};
+    defer ablated.deinit();
+    const ablation = try ablated.init(&.{ctx});
+    var row: RowBuild = .{};
+    try buildRow(xfm, b, ctx, token_ids, ablation, true, &row);
+    defer if (row.angles.ctx != null) {
+        _ = mlx.mlx_array_free(row.angles);
+    };
+    if (ctx.prefill) ctx.adopt_slot = 0;
+    var out: abi.ForwardOut = .{ .captured = &row.captured };
+    if (b.dist_peer) |peer| {
+        intree.enter(ctx);
+        defer intree.leave();
+        if (peer.mode == .tensor) {
+            try forwardDistTensor(xfm.allocator, b.table, b.model, &row.f, token_ids, row.base, peer, &out, row.captured[0..row.n_captured], xfm.s);
+        } else if (plugin_config.tableDist(b.table)) |dist| {
+            try forwardDistPipeline(b.table, b.model, dist, &row.f, row.base, peer, &out, row.captured[0..row.n_captured]);
+        } else {
+            return error.DistArchUnsupported;
+        }
+    } else {
+        intree.enter(ctx);
+        const v = b.table.forward(b.model, &row.f, &out);
+        intree.leave();
+        if (!v.isOk()) {
+            freeOut(&out, row.captured[0..row.n_captured]);
+            log.err("[plugin] {s}: forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+            // A prompt past what the model serves is the request's to fix: the host answers it as the overflow 400.
+            return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+        }
+    }
+    return settleRow(xfm, b, ctx, &row, &out);
+}
+
+/// The slots one plugin prefill group carries: the engine's widest batch (`MAX_BATCH_ROWS`).
+pub const max_prefill_group = MAX_BATCH_ROWS;
+
+/// Several slots' prompt spans as one plugin call (`Caps.batches_prefill`): each ctx's span is
+/// carried exactly as `forward` would carry it alone (the shared `buildRow`/`settleRow`), and
+/// `ModelTable.forward_group` runs them together. `logits_out[k]` receives what `forward` returns
+/// for row k (the caller owns it); the ctx captures are filled in place.
+pub fn forwardPrefillGroup(xfm: *Transformer, ctxs: []const *ForwardCtx, token_ids: []const Array, logits_out: []Array) !void {
+    const b = xfm.plugin orelse return error.PluginForwardUnsupported;
+    const forward_group = b.table.forwardGroupOf() orelse return error.PluginForwardUnsupported;
+    const n = ctxs.len;
+    if (n == 0 or n > max_prefill_group or token_ids.len != n or logits_out.len != n) return error.PluginForwardUnsupported;
+    if (b.dist_peer != null) return error.PluginForwardUnsupported;
+    var builds: [max_prefill_group]RowBuild = @splat(.{});
+    var fs: [max_prefill_group]abi.Forward = undefined;
+    var outs: [max_prefill_group]abi.ForwardOut = @splat(.{});
+    var built: usize = 0;
+    // Angles are freed here for built rows; every row's ablation table is freed by the defer
+    // below, on success and on every error path (a per-iteration errdefer covers only its own
+    // iteration, so earlier rows would leak on a later row's failure).
+    errdefer for (builds[0..built]) |*row| {
+        if (row.angles.ctx != null) _ = mlx.mlx_array_free(row.angles);
+    };
+    defer for (builds[0..n]) |*row| row.ablated.deinit();
+    for (ctxs, token_ids, 0..) |ctx, ids, k| {
+        const sh = mlx.getShape(ids);
+        if (sh.len != 2 or sh[0] != 1 or sh[1] <= 0) return error.PluginForwardUnsupported;
+        // What a group row cannot carry (the solo path serves these itself): refuse before any work.
+        if (ctx.capture_layers != null or ctx.mrope_pos != null or ctx.prefill_mask_add != null) return error.PluginForwardUnsupported;
+        if (ctx.step_embeds != null or ctx.vision_embeddings != null or ctx.tree != null) return error.PluginForwardUnsupported;
+        if (ctx.spec_verify or ctx.ple_defer or xfm.embedding_mode) return error.PluginForwardUnsupported;
+        const row_ablation = try builds[k].ablated.init(&.{ctx});
+        try buildRow(xfm, b, ctx, ids, row_ablation, false, &builds[k]);
+        fs[k] = builds[k].f;
+        built = k + 1;
+    }
+    for (ctxs) |ctx| {
+        if (ctx.prefill) ctx.adopt_slot = 0;
+    }
+    intree.enterBatch(ctxs);
+    const v = forward_group(b.model, &fs, &outs, @intCast(n));
+    intree.leaveBatch();
+    for (builds[0..n]) |*row| {
+        if (row.angles.ctx != null) {
+            _ = mlx.mlx_array_free(row.angles);
+            row.angles = .{};
+        }
+    }
+    if (!v.isOk()) {
+        for (outs[0..n]) |*o| freeOut(o, &.{});
+        log.err("[plugin] {s}: group forward failed: {s}\n", .{ b.table.name.slice(), v.why.slice() });
+        return if (v.code == .too_large) error.PromptPastServedContext else error.PluginForwardFailed;
+    }
+    // Settle into a scratch array first: a settle failure frees the rows already settled and the
+    // rows not yet reached, and hands the caller nothing.
+    var results: [max_prefill_group]Array = @splat(.{});
+    for (ctxs, 0..) |ctx, k| {
+        results[k] = settleRow(xfm, b, ctx, &builds[k], &outs[k]) catch |e| {
+            for (results[0..k]) |r| {
+                if (r.ctx != null) _ = mlx.mlx_array_free(r);
+            }
+            for (outs[k + 1 .. n]) |*o| freeOut(o, &.{});
+            return e;
+        };
+    }
+    for (results[0..n], 0..) |r, k| logits_out[k] = r;
 }
 
 /// The served model's own block drafter (`SpecHooks.native_drafter`), null without one.
@@ -1689,6 +1839,12 @@ pub fn nativeDrafter(xfm: *const Transformer) ?*const abi.NativeDrafter {
     const spec = b.table.spec orelse return null;
     if (spec.size < @offsetOf(abi.SpecHooks, "native_drafter") + @sizeOf(?*const abi.NativeDrafter)) return null;
     return spec.native_drafter;
+}
+
+/// Tells the served model its load is ready (`ModelTable.ready`): after the load's own requests, before it serves.
+pub fn ready(xfm: *const Transformer) void {
+    const b = xfm.plugin orelse return;
+    if (b.table.readyOf()) |f| f(b.model);
 }
 
 /// The draft stages of the served model's native drafter (`SpecFacts.native_stages`); 0 without one.
@@ -1767,6 +1923,12 @@ pub fn nativeRound(xfm: *Transformer, ctx: *ForwardCtx, t1: u32, ask: RoundAsk) 
 /// A finished slot's sequence (its prompt, then what it generated), kept for a native drafter: the next request that
 /// repeats it can continue the drafter's state (`adoptFor`). The oldest record goes first.
 pub fn noteSequence(xfm: *Transformer, slot: u32, prompt: []const u32, generated: []const u32) void {
+    noteSequenceWith(xfm, slot, prompt, generated, true);
+}
+
+/// `noteSequence` with explicit `retain_slot` control: when false (deterministic requests whose drafter GPU state is
+/// never adopted), the token sequence is still kept for copy-drafting while `settle.release` frees the slot's GPU state.
+pub fn noteSequenceWith(xfm: *Transformer, slot: u32, prompt: []const u32, generated: []const u32, retain_slot: bool) void {
     if (slot == 0 or nativeDrafter(xfm) == null) return;
     const b = xfm.plugin.?;
     var to: usize = 0;
@@ -1778,13 +1940,18 @@ pub fn noteSequence(xfm: *Transformer, slot: u32, prompt: []const u32, generated
         if (q.at < b.seqs[to].at) to = i;
     }
     const q = &b.seqs[to];
+    if (q.retained and q.slot != 0 and q.slot != slot) {
+        if (b.table.release_slot) |f| f(b.model, q.slot);
+    }
     q.tokens.clearRetainingCapacity();
     q.slot = 0;
+    q.retained = false;
     q.tokens.appendSlice(std.heap.c_allocator, prompt) catch return;
     q.tokens.appendSlice(std.heap.c_allocator, generated) catch return;
     b.clock += 1;
     q.slot = slot;
     q.at = b.clock;
+    q.retained = retain_slot;
 }
 
 /// A recorded slot and the positions its sequence shares with a prompt. `tail`: the record past them (a repeated
@@ -1795,10 +1962,19 @@ pub const Adopt = struct { slot: u32, len: u64, tail: []const u32 = &.{} };
 /// went to the request that repeated it. Null unless they agree over half of `prompt`: one that shares a template's
 /// first ids with a record would take its state and leave the conversation that owns it none.
 pub fn adoptFor(xfm: *const Transformer, prompt: []const u32) ?Adopt {
+    return adoptSearch(xfm, prompt, false);
+}
+
+/// Like `adoptFor`, restricted to slots whose GPU drafter state is still retained (skips released greedy or already-adopted slots).
+pub fn adoptRetainedFor(xfm: *const Transformer, prompt: []const u32) ?Adopt {
+    return adoptSearch(xfm, prompt, true);
+}
+
+fn adoptSearch(xfm: *const Transformer, prompt: []const u32, retained_only: bool) ?Adopt {
     if (nativeDrafter(xfm) == null) return null;
     var best: ?Adopt = null;
     var newest: u64 = 0;
-    for (xfm.plugin.?.seqs) |q| if (q.slot != 0) {
+    for (xfm.plugin.?.seqs) |q| if (q.slot != 0 and (!retained_only or q.retained)) {
         const n = std.mem.indexOfDiff(u32, q.tokens.items, prompt) orelse @min(q.tokens.items.len, prompt.len);
         if (n == 0 or n * 2 < prompt.len) continue;
         if (best == null or n > best.?.len or (n == best.?.len and q.at > newest)) {
@@ -2521,6 +2697,17 @@ test "plugin driver: the load settings carry the model's lm_head_mxfp8 and mtp" 
     try std.testing.expectEqualStrings("{\"lm_head_mxfp8\":false,\"mtp\":false,\"ctx_size\":262144}", loadSettings(&buf, &c));
 }
 
+test "plugin driver: the load settings decline a plugin's accelerators only where the load declined them" {
+    var buf: [256]u8 = undefined;
+    var c: ModelConfig = .{};
+    try std.testing.expectEqualStrings("{}", loadSettings(&buf, &c));
+    c.accel_declined = true;
+    try std.testing.expectEqualStrings("{\"accel\":false}", loadSettings(&buf, &c));
+    // Every setting at once fits the buffers the load and the preflight hand it.
+    c = .{ .lm_head_mxfp8_override = false, .mtp_override = false, .int8_prefill_override = false, .stream_experts_override = .{ .rows = std.math.maxInt(u32) }, .ctx_override = std.math.maxInt(u32), .accel_declined = true };
+    try std.testing.expect(std.mem.indexOf(u8, loadSettings(&buf, &c), "\"accel\":false") != null);
+}
+
 test "driver: a DeepSeek-V4.1 pack's vision, aligner and image rows move to the tower; its trunk stays" {
     var c: ModelConfig = .{ .model_type = "deepseek_v41" };
     for ([_][]const u8{ "vision.patch_embed.proj.weight", "aligner.w1.weight", "image_newline" }) |k| try std.testing.expect(towerKey(&c, k));
@@ -3197,6 +3384,61 @@ test "plugin driver: a prompt names the finished slot whose sequence it repeats"
     x.plugin = &plain_bound;
     noteSequence(&x, 9, &.{ 1, 2 }, &.{});
     try t.expect(adoptFor(&x, &.{ 1, 2 }) == null);
+}
+
+// Bar: unretained slots release immediately on settle.release; retained slots defer release until evicted from seqs[4].
+test "plugin driver: noteSequenceWith releases unretained slots immediately and evicted retained slots on overwrite" {
+    const t = std.testing;
+    const Fake = struct {
+        var released: [8]u32 = @splat(0);
+        var n_released: usize = 0;
+        fn step(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
+            return .ok;
+        }
+        fn releaseSlot(_: *anyopaque, slot: u32) callconv(.c) void {
+            if (n_released < released.len) {
+                released[n_released] = slot;
+                n_released += 1;
+            }
+        }
+        const drafter: abi.NativeDrafter = .{ .step = &step };
+        const spec: abi.SpecHooks = .{ .native_drafter = &drafter };
+        const table: abi.ModelTable = .{ .name = .of("native_release"), .claims = undefined, .parse = undefined, .free_parsed = undefined, .bill = undefined, .load = undefined, .unload = undefined, .forward = undefined, .release_slot = &releaseSlot, .cache = &.{}, .spec = &spec, .weights = &.{} };
+    };
+    Fake.n_released = 0;
+    var m: u8 = 0;
+    var bound: Bound = .{ .table = &Fake.table, .model = &m };
+    defer for (&bound.seqs) |*q| q.tokens.deinit(std.heap.c_allocator);
+    var x: Transformer = undefined;
+    x.plugin = &bound;
+
+    // Unretained slot (greedy): noted for copy-drafting, released immediately by settle.release.
+    noteSequenceWith(&x, 1, &.{ 10, 20 }, &.{30}, false);
+    var c1: ForwardCtx = undefined;
+    c1.plugin_slot = 1;
+    settle.release(&x, &c1);
+    try t.expectEqual(@as(usize, 1), Fake.n_released);
+    try t.expectEqual(@as(u32, 1), Fake.released[0]);
+    try t.expectEqualSlices(u32, &.{30}, adoptFor(&x, &.{ 10, 20 }).?.tail);
+    try t.expect(adoptRetainedFor(&x, &.{ 10, 20 }) == null);
+
+    // Retained slots (sampled): settle.release defers release while in seqs[4]; a 5th entry evicts the oldest retained slot.
+    for ([_]u32{ 2, 3, 4, 5 }) |id| {
+        noteSequenceWith(&x, id, &.{id}, &.{}, true);
+        var c: ForwardCtx = undefined;
+        c.plugin_slot = id;
+        settle.release(&x, &c);
+    }
+    try t.expectEqual(@as(u32, 2), adoptRetainedFor(&x, &.{2}).?.slot);
+    try t.expectEqual(@as(usize, 1), Fake.n_released);
+    // Evicting slot 2 triggers release_slot(2).
+    noteSequenceWith(&x, 6, &.{6}, &.{}, true);
+    try t.expectEqual(@as(usize, 2), Fake.n_released);
+    try t.expectEqual(@as(u32, 2), Fake.released[1]);
+    // Adopting slot 3 clears its retained bit so subsequent eviction does not double-release it.
+    bound.clearRetainedSlot(3);
+    noteSequenceWith(&x, 7, &.{7}, &.{}, false);
+    try t.expectEqual(@as(usize, 2), Fake.n_released);
 }
 
 // Bar: a round's reported position is the start plus the tokens it committed, exactly: one reaching past it (the

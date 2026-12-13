@@ -15,7 +15,8 @@ const gguf_files = @import("../../sdk/quant/gguf/files.zig");
 
 /// What can serve a model; the per-model `engine` setting (Model Settings' engine picker) and each
 /// `/v1/models` row's `engines` use these names. No setting leaves the choice to the server.
-pub const Engine = enum { mlx, ane, ds4, llama };
+pub const Engine = enum { mlx, ane, llama };
+pub const Qwen4Mode = @import("../../sdk/blocks/dit/w8a8.zig").Qwen4Mode;
 
 pub const Override = struct {
     ctx_size: ?u32 = null,
@@ -25,6 +26,7 @@ pub const Override = struct {
     mtp_greedy_tail: ?bool = null,
     /// LOSSY int8-activation prefill for 2-bit Prism packs (`qmm_int8`).
     int8_prefill: ?bool = null,
+    qwen4_w8a8: ?Qwen4Mode = null,
     /// LOSSY: a dense bf16 head quantized to MXFP8 at load (`--lm-head-mxfp8`, on by default on integrated CUDA).
     lm_head_mxfp8: ?bool = null,
     /// Serve this model on the Neural Engine (`arch/ane_lm.zig`) instead of the GPU.
@@ -48,7 +50,7 @@ pub const Override = struct {
 
     pub fn isEmpty(o: Override) bool {
         return o.ctx_size == null and o.kv_quant == null and o.mtp == null and o.mtp_acceptance == null and
-            o.mtp_greedy_tail == null and o.int8_prefill == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null;
+            o.mtp_greedy_tail == null and o.int8_prefill == null and o.qwen4_w8a8 == null and o.lm_head_mxfp8 == null and o.ane == null and o.stream_experts == null and o.engine == null and o.chat_template_kwargs == null and o.config_overrides == null and o.drafter == null and o.loopcd == null;
     }
 
     /// Whether the model runs on the Neural Engine: the engine setting's choice, else the `ane` switch.
@@ -56,14 +58,13 @@ pub const Override = struct {
         return switch (o.engine orelse return o.ane) {
             .ane => true,
             .mlx => false,
-            .ds4, .llama => o.ane,
+            .llama => o.ane,
         };
     }
 
     /// The embedded engine the setting forces on a GGUF, if it names one.
     pub fn ggufEngine(o: Override) ?engine_pick.Engine {
         return switch (o.engine orelse return null) {
-            .ds4 => .ds4,
             .llama => .llama,
             .mlx, .ane => null,
         };
@@ -223,6 +224,10 @@ fn fromValue(alloc: std.mem.Allocator, v: std.json.Value) Override {
     };
     if (obj.get("int8_prefill")) |m| switch (m) {
         .bool => |b| o.int8_prefill = b,
+        else => {},
+    };
+    if (obj.get("qwen4_w8a8")) |m| switch (m) {
+        .string => |name| o.qwen4_w8a8 = std.meta.stringToEnum(Qwen4Mode, name),
         else => {},
     };
     if (obj.get("lm_head_mxfp8")) |m| switch (m) {
@@ -724,13 +729,24 @@ test "model_settings: engine names an engine; it outranks the ane switch and for
     try std.testing.expectEqual(@as(?bool, true), a.aneChoice());
     try std.testing.expectEqual(@as(?engine_pick.Engine, null), a.ggufEngine());
     try std.testing.expectEqual(@as(?bool, false), s.lookup(t, "/m/b").aneChoice());
-    try std.testing.expectEqual(@as(?engine_pick.Engine, .ds4), s.lookup(t, "/m/c").ggufEngine());
-    try std.testing.expectEqual(@as(?bool, null), s.lookup(t, "/m/c").aneChoice());
+    // A removed engine's name reads as no setting.
+    try std.testing.expect(s.lookup(t, "/m/c").isEmpty());
     try std.testing.expectEqual(@as(?engine_pick.Engine, .llama), s.lookup(t, "/m/d").ggufEngine());
     try std.testing.expectEqual(@as(?bool, true), s.lookup(t, "/m/d").aneChoice());
     try std.testing.expect(s.lookup(t, "/m/e").isEmpty());
     try std.testing.expect(s.lookup(t, "/m/f").isEmpty());
     try std.testing.expectEqual(@as(?bool, true), s.lookup(t, "/m/g").aneChoice());
+}
+
+test "qwen4 W8A8 settings select a per-model mode" {
+    const a = std.testing.allocator;
+    var s = try parse(a,
+        \\{"/a":{"qwen4_w8a8":"off"},"/b":{"qwen4_w8a8":"experts"},"/c":{"qwen4_w8a8":"bogus"}}
+    );
+    defer s.deinit();
+    try std.testing.expectEqual(.off, s.lookup(a, "/a").qwen4_w8a8.?);
+    try std.testing.expectEqual(.experts, s.lookup(a, "/b").qwen4_w8a8.?);
+    try std.testing.expect(s.lookup(a, "/c").isEmpty());
 }
 
 test "model_settings: int8_prefill is a boolean, anything else is unset" {
