@@ -23,4 +23,9 @@ final class MonitoringPaneTests: XCTestCase {
         }
         XCTAssertNil(ChatWorkspace.conversation.console)
     }
+
+    func testPageZoomFollowsInterfaceTextSize() {
+        XCTAssertEqual(ConsolePane.pageZoom(for: .medium), 1)
+        XCTAssertEqual(ConsolePane.pageZoom(for: .xlarge), 1.25)
+    }
 }

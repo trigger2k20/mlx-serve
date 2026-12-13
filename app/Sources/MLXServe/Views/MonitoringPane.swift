@@ -46,11 +46,16 @@ struct ConsolePane: View {
         }
     }
 
+    /// The web page follows the interface text size like the native views do.
+    static func pageZoom(for size: InterfaceTextSize) -> CGFloat { size.factor }
+
     static func makeWebView(pinned: ConsoleView) -> WKWebView {
         let config = WKWebViewConfiguration()
         config.userContentController.addUserScript(
             WKUserScript(source: pinScript(pinned), injectionTime: .atDocumentStart, forMainFrameOnly: true))
-        return WKWebView(frame: .zero, configuration: config)
+        let view = WKWebView(frame: .zero, configuration: config)
+        view.pageZoom = pageZoom(for: InterfaceTextScale.shared.size)
+        return view
     }
 
     /// Re-pins a loaded console to another view.
@@ -91,6 +96,7 @@ private struct ConsoleWebView: NSViewRepresentable {
     }
 
     func updateNSView(_ view: WKWebView, context: Context) {
+        view.pageZoom = ConsolePane.pageZoom(for: InterfaceTextScale.shared.size)
         let was = context.coordinator
         if was.url?.host != url.host || was.url?.port != url.port {
             view.load(URLRequest(url: url))
