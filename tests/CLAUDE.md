@@ -62,7 +62,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_responses_api.sh`, `test_responses_streaming.sh` /v1/responses · `test_output_config.sh` Anthropic `output_config`
 - `test_ollama_api.sh` /api/* · `test_continuation.sh` continue a partial reply · `test_timings.sh` `timings` block
 - `test_models_capabilities.sh` /v1/models capabilities · `test_metrics.sh`, `test_metrics_outcomes.sh` --metrics
-- `test_index_page.sh` **H** console at GET / · `test_route_404_no_load.sh` unknown path loads nothing · `test_model_fallback_log.sh` unknown model id logged + counted
+- `test_index_page.sh` **H** console at GET / · `test_route_404_no_load.sh` unknown path loads nothing · `test_model_fallback_log.sh` unknown model id logged + counted · `test_unregistered_model_400.sh` a media 400 after a fallback names the unregistered id
 - `test_headless_spec_flags.sh` **H** headless honours spec flags, 404 before resolution
 - `test_providers.sh` **H** upstream providers via stubs · `test_launch_cmd.sh` `mlx-serve launch <agent>`
 - `test_launch_script.sh` **H** GET /launch · `test_website_agent_install.sh` **H** website/agent.sh
@@ -146,6 +146,7 @@ Marks: **H** no model needed; **E** env-gated on a pack (SKIP without); **R** ne
 - `test_qsa_nax_prefill.py` **R** QSA NAX prefill · `qsa_nax_precision.py` float64 QSA kernel oracle
 - `test_dsv4.sh` **E**, `test_dsv41.sh` **E** DeepSeek V4/V4.1 · `test_bailing_hybrid.sh` **E** Ling 3.0
 - `test_text_lora.sh` **E** LoRA on a text model (Inkling 2: `--lora` fold, `--lora-module` alias, cold reload, quantized refusal; qwen3_5: an mlx-lm adapter unfused, zero-B bit-equal, stray and MoE refusals)
+- `test_glp.sh` **E** a GLP control vector steers a Qwen4 pack (`--glp`): launch and load refusals by name, `/props`, alpha 0 bit-equal to stock, the vector moves the logits
 - `test_muse_glimmer.sh` **E**, `test_muse_repetition.sh` **E** Muse · `test_glm5_next.sh` **E**
 - `test_flint.sh` **E** · `test_minicpmv4_7.sh` **E** · `test_nemotron_bolt.py` Nemotron 3.5
 - `test_ud_moe.sh` · `test_nvfp4.sh` · `test_dense_bf16.sh` · `test_hadamard_fidelity.sh` (+ `hadamard_fidelity.py`)
